@@ -24,6 +24,8 @@ Stdlib-only HTTP (no third-party packages required), job-carrying bookings (--jo
             [--shared] [--all-members] --job '...' | -- cmd     v2 work queue: runs when safe, strictly in turn
   gpub queue [--all]                            the work queue in run order, with why each request is waiting
   gpub dequeue <q>                              cancel a queued request (a placed one is a booking: release/cancel it)
+  gpub free [--gpu any|X|group] [--for 2h] [--within 2d] [-n 3]
+            when is the next free block? lists open windows per GPU and the `gpub book --at ...` line to take one (books nothing)
 
 Config: ~/.config/gpub/config.json  {"url": "http://127.0.0.1:8766", "machine": "rtxbox", "token": "<token>"}  (GPUB_CONFIG overrides)
 No third-party package is required. python-dateutil (Ubuntu ships it) enables fuzzy --at phrases; without it use ISO / HH:MM / +30m.
@@ -382,6 +384,40 @@ def cmd_dequeue(a):
     print(api("POST", f"/queue/{a.id}/cancel"))
 
 
+def cmd_free(a):
+    """When is the next free block? Books nothing."""
+    dur = parse_duration(a.for_)
+    within = parse_duration(a.within) if a.within else 7 * 1440
+    r = api("GET", "/free", auth=False, params={"resource": a.gpu, "duration_min": dur, "horizon_h": max(1, -(-within // 60)),
+                                                "limit": a.n, "mode": "shared" if a.shared else "exclusive"})
+    now = dt.datetime.fromisoformat(r["now"])
+    print(f"free {a.for_} blocks on {a.gpu} within {a.within or '7d'} (times local; nothing booked):")
+    for x in r["resources"]:
+        if x.get("skipped"):
+            print(f"  {x['resource_id']:16} skipped: {x['skipped']}"); continue
+        if not x["windows"]:
+            print(f"  {x['resource_id']:16} none"); continue
+        for i, w in enumerate(x["windows"]):
+            st = dt.datetime.fromisoformat(w["start"])
+            start = "NOW" if st <= now else fmt_local(w["start"])
+            end = "open" if not w["end"] else fmt_local(w["end"])
+            name = x["resource_id"] if i == 0 else ""
+            print(f"  {name:16} {start:15} -> {end:15}")
+        extra = []
+        if x.get("queued_ahead"): extra.append(f"{x['queued_ahead']} queued request(s) take the next opening first")
+        if x.get("gate_now"): extra.append(f"start gate now: {x['gate_now']}")
+        if extra: print(f"  {'':16} note: " + "; ".join(extra))
+    n = r.get("next")
+    if n:
+        st = dt.datetime.fromisoformat(n["start"])
+        at = "now" if st <= now else dt.datetime.fromisoformat(n["start"]).astimezone(LOCAL_TZ).strftime("%Y-%m-%dT%H:%M")
+        print(f"next: {n['resource_id']} at {'NOW' if at == 'now' else fmt_local(n['start'])}")
+        print(f"book it: gpub book --gpu {n['resource_id']} --at {at} --for {a.for_} --purpose '...'")
+    else:
+        print("next: nothing fits in that window")
+        return 3
+
+
 def cmd_time(a):
     t0 = time.time(); r = api("GET", "/time", auth=False); rtt = time.time() - t0
     srv = dt.datetime.fromisoformat(r["utc"]); skew = (srv - dt.datetime.now(dt.UTC)).total_seconds() + rtt / 2
@@ -440,6 +476,13 @@ def main():
     s.add_argument("argv", nargs=argparse.REMAINDER); s.set_defaults(f=cmd_submit)
     s = sub.add_parser("queue", help="the work queue in run order"); s.add_argument("--all", action="store_true")
     s.add_argument("-n", type=int, default=100); s.set_defaults(f=cmd_queue)
+    s = sub.add_parser("free", help="when is the next free block? (books nothing)")
+    s.add_argument("--gpu", default="any", help="a GPU, a group, or 'any' (default)")
+    s.add_argument("--for", dest="for_", default="1h", help="block length: 90m, 2h, 1d (default 1h)")
+    s.add_argument("--within", help="search this far ahead (default 7d)")
+    s.add_argument("--shared", action="store_true", help="fit beside shared bookings (only exclusive ones block)")
+    s.add_argument("-n", type=int, default=3, help="windows per GPU (default 3)")
+    s.set_defaults(f=cmd_free)
     s = sub.add_parser("dequeue", help="cancel a queued request"); s.add_argument("id", type=int); s.set_defaults(f=cmd_dequeue)
     a = ap.parse_args()
     if a.cmd in ("run", "book", "submit") and a.argv[:1] == ["--"]:

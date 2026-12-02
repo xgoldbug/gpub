@@ -63,7 +63,7 @@ MIGRATIONS = [SQL_DIR / "migration_01_agents.sql", SQL_DIR / "migration_02_pairs
               SQL_DIR / "migration_03_queue.sql"]   # applied after SCHEMA, in order
 LOCK_MAX_HOLD_H = 6.0            # stale-lock age; must match the max-hold rule of any legacy tool sharing the lockfile
 PRIORITY_RANK = {"critical": 0, "sweep": 1, "interactive": 2, "background": 3}
-VERSION = "gpub-coordinator 2.0"
+VERSION = "gpub-coordinator 2.1"
 AGENT_STALE_S = float(os.environ.get("GPUB_AGENT_STALE_S", "300"))   # telemetry older than this -> AGENT_DOWN (yellow); env only for the gate fixture
 AGENT_SIGNAL_TYPES = {"SQUATTER_DETECTED", "OLLAMA_UNLOADED", "COORDINATOR_DEGRADED", "JOB_OVERRUN", "JOB_SLOT_END_TERM",
                       "CLOCK_SKEW", "AGENT_UP", "AGENT_NOTE", "LANE_BLOCKED"}
@@ -467,6 +467,44 @@ def _place(c, q: dict, r: dict, now: dt.datetime) -> bool:
     except (pgerr.ExclusionViolation, pgerr.RaiseException, pgerr.CheckViolation, pgerr.ForeignKeyViolation) as e:
         _wait(c, q, f"{r['resource_id']}: {str(e).splitlines()[0][:200]}")
         return False
+
+
+def free_windows(c, rid: str, duration_min: int, now: dt.datetime, horizon_h: int = 168, limit: int = 3,
+                 mode: str = "exclusive") -> dict:
+    """Read-only: the next calendar gaps on resource rid (a group needs every member free) long enough for duration_min,
+    searched over [now, now+horizon_h]. Nothing is booked. A window whose 'end' is None stays open past the horizon.
+    Shared requests only clash with exclusive bookings (the VRAM budget is checked at booking time, not here).
+    'queued_ahead' = waiting queue requests that would take this GPU's next opening before a new request."""
+    r = c.execute("SELECT * FROM resources WHERE resource_id=%s", (rid,)).fetchone()
+    if not r:
+        return {"resource_id": rid, "error": "no such resource"}
+    out: dict = {"resource_id": rid, "duration_min": duration_min, "windows": []}
+    if not r["enabled"]:
+        out["skipped"] = "disabled"; return out
+    rids = [rid] + list(r.get("members") or [])
+    horizon = now + dt.timedelta(hours=horizon_h)
+    clash_modes = ["exclusive", "shared"] if mode == "exclusive" else ["exclusive"]
+    busy = c.execute("""SELECT lower(slot) AS s, upper(slot) AS e FROM bookings
+                         WHERE resource_id = ANY(%s) AND state IN ('booked','active') AND mode = ANY(%s)
+                           AND slot && tstzrange(%s,%s,'[)') ORDER BY lower(slot)""",
+                     (rids, clash_modes, now, horizon)).fetchall()
+    need = dt.timedelta(minutes=duration_min)
+    cursor = now
+    for b in busy:
+        if b["s"] > cursor and b["s"] - cursor >= need:
+            out["windows"].append({"start": cursor, "end": b["s"]})
+            if len(out["windows"]) >= limit: break
+        cursor = max(cursor, b["e"])
+    if len(out["windows"]) < limit and cursor < horizon and horizon - cursor >= need:
+        out["windows"].append({"start": cursor, "end": None})
+    pools = [rid] + (["any"] if r.get("any_order") is not None and not r.get("members") else [])
+    out["queued_ahead"] = c.execute("SELECT count(*) AS n FROM queue WHERE state='queued' AND target = ANY(%s)",
+                                    (pools,)).fetchone()["n"]
+    if out["windows"] and out["windows"][0]["start"] <= now:
+        why = gate_reason(c, r, 0, duration_min, now, mode) if not r.get("members") else None
+        if why and not why.startswith("booked"):
+            out["gate_now"] = why          # the calendar is open now, but a start gate would hold a queued job
+    return out
 
 
 def tick(db: str) -> None:
@@ -1060,6 +1098,37 @@ def build_app(db: str):
             c.commit()
             return {"signal_id": sid}
 
+    # ---- v2.1 free-time finder (read-only)
+    @app.get("/free")
+    def free(resource: str = "any", duration_min: int = 60, horizon_h: int = 168, limit: int = 3,
+             mode: str = "exclusive"):
+        """When is the next block of duration_min free? resource = a GPU, a group, or 'any' (the any_order pool,
+        else every enabled single GPU). Books nothing; to take a window, `gpub book --at <start>`."""
+        if duration_min <= 0 or duration_min > 7 * 24 * 60: raise HTTPException(422, "duration_min must be 1..10080")
+        if mode not in ("exclusive", "shared"): raise HTTPException(422, "mode must be exclusive or shared")
+        horizon_h = max(1, min(horizon_h, 24 * 31)); limit = max(1, min(limit, 20))
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        with conn() as c:
+            if resource == "any":
+                rs = c.execute("SELECT * FROM resources WHERE enabled AND (members IS NULL OR cardinality(members)=0)").fetchall()
+                pool = [x for x in rs if x.get("any_order") is not None] or rs
+                rids = [x["resource_id"] for x in sorted(pool, key=lambda x: (x.get("any_order") if x.get("any_order")
+                                                                              is not None else 1e9, x["resource_id"]))]
+            else:
+                rids = [resource]
+            res = [free_windows(c, rid, duration_min, now, horizon_h, limit, mode) for rid in rids]
+        if len(res) == 1 and res[0].get("error"): raise HTTPException(404, res[0]["error"])
+        firsts = [(x["windows"][0]["start"], i) for i, x in enumerate(res) if x.get("windows")]
+        nxt = None
+        if firsts:
+            t, i = min(firsts)
+            nxt = {"resource_id": res[i]["resource_id"], "start": t.isoformat()}
+        for x in res:
+            x["windows"] = [{"start": w["start"].isoformat(), "end": w["end"].isoformat() if w["end"] else None}
+                            for w in x.get("windows", [])]
+        return {"now": now.isoformat(), "duration_min": duration_min, "horizon_h": horizon_h, "next": nxt,
+                "resources": res}
+
     # ---- v2 work queue
     class QueueIn(BaseModel):
         name: str = Field(min_length=1, max_length=120)
@@ -1227,6 +1296,16 @@ def build_app(db: str):
                 where = f" on {q['placed_on']} as #{q['booking_id']}" if q["booking_id"] else f" -> {q['target']}"
                 lines.append(f"- q{q['id']} {q['state'].upper():9} {q['name']}{where} ({q['priority']}, {float(q['need_gb']):g} GB)"
                              + (f" — {q['wait_reason']}" if q["wait_reason"] else ""))
+            lines.append("")
+        nowr = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        singles = c.execute("SELECT resource_id FROM resources WHERE enabled ORDER BY resource_id").fetchall()
+        if singles:
+            lines.append("## Next free 1-hour block")
+            for x in singles:
+                fw = free_windows(c, x["resource_id"], 60, nowr, 168, 1)
+                w = (fw.get("windows") or [None])[0]
+                when = ("none in 7 days" if not w else "now" if w["start"] <= nowr else f"{w['start']:%a %m-%d %H:%M}Z")
+                lines.append(f"- {x['resource_id']}: {when}" + (f" ({fw['queued_ahead']} queued ahead)" if fw.get("queued_ahead") else ""))
             lines.append("")
         lines.append("## Signals (yellow/red, newest first)")
         for s in c.execute("SELECT * FROM signals WHERE severity IN ('yellow','red') AND ts >= %s ORDER BY ts DESC LIMIT 40",
