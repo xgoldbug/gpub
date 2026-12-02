@@ -1,0 +1,18 @@
+{
+  "mesh": "two-sparks",
+  "machines": [
+    {"name": "spark2", "os": "linux", "ip": "192.168.100.11", "role": "runs the coordinator"},
+    {"name": "spark1", "os": "linux", "ip": "192.168.100.10"}
+  ],
+  "resources": [
+    {"id": "spark2-gb10", "machine": "spark2", "preset": "gb10", "budget_gb": 105, "any_order": 1,
+     "gates": {"max_temp_c": 75, "settle_s": 600, "reserve_gb": 16},
+     "notes": "121 GB unified; 16 GB kept for the desktop. Queue: tried first by --gpu any."},
+    {"id": "spark1-gb10", "machine": "spark1", "preset": "gb10", "budget_gb": 105, "any_order": 2,
+     "gates": {"max_temp_c": 75, "settle_s": 600, "reserve_gb": 16},
+     "notes": "121 GB unified; 16 GB kept for the desktop. A resident served model shows up in measured free memory."}
+  ],
+  "groups": [
+    {"id": "spark-duo", "members": ["spark2-gb10", "spark1-gb10"], "link": "qsfp", "driver": "spark2-gb10"}
+  ]
+}

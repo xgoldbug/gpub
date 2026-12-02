@@ -57,8 +57,18 @@ def resolve(mesh: dict, presets: dict, links: dict) -> tuple[list[dict], list[di
             errs.append(f"resource {rid}: budget_gb {budget} must be > 0 and <= memory_gb {mem}")
         model = r.get("model") or (pr["label"] if pr.get("memory_gb") is not None else
                                    f"{pr.get('name', pr['label'])} ({mem} GB{' unified' if pr['memory'] == 'unified' else ''})")
+        gates = r.get("gates") or {}
+        for k in gates:
+            if k not in ("max_temp_c", "settle_s", "reserve_gb"):
+                errs.append(f"resource {rid}: unknown gate {k!r} (max_temp_c, settle_s, reserve_gb)")
+        for k, v in gates.items():
+            if not isinstance(v, (int, float)) or v < 0:
+                errs.append(f"resource {rid}: gate {k} must be a number >= 0")
+        if r.get("any_order") is not None and not isinstance(r.get("any_order"), int):
+            errs.append(f"resource {rid}: any_order must be an integer (low = tried first by --gpu any)")
         res_out.append({"id": rid, "machine": r.get("machine"), "model": model, "memory_gb": mem,
-                        "budget_gb": budget, "lockfile": r.get("lockfile"), "notes": r.get("notes")})
+                        "budget_gb": budget, "lockfile": r.get("lockfile"), "notes": r.get("notes"),
+                        "gates": gates, "any_order": r.get("any_order")})
     rids = [r["id"] for r in res_out]
     for n in {n for n in rids if rids.count(n) > 1}:
         errs.append(f"resource {n!r} is listed twice")
@@ -103,6 +113,11 @@ def to_sql(resources: list[dict], groups: list[dict]) -> str:
         out.append("INSERT INTO resources (resource_id, host_machine, model, capacity_gb, gpu_lock_path, notes) VALUES "
                    f"({q(r['id'])}, {q(r['machine'])}, {q(r['model'])}, {r['budget_gb']}, {q(r['lockfile'])}, "
                    f"{q(note)}) ON CONFLICT (resource_id) DO NOTHING;")
+        g = r.get("gates") or {}
+        if g or r.get("any_order") is not None:   # v2 start gates + 'any' pool (migration_03); re-applied every run
+            num = lambda v: "NULL" if v is None else str(v)
+            out.append(f"UPDATE resources SET max_temp_c={num(g.get('max_temp_c'))}, settle_s={int(g.get('settle_s') or 0)}, "
+                       f"reserve_gb={num(g.get('reserve_gb'))}, any_order={num(r.get('any_order'))} WHERE resource_id={q(r['id'])};")
     for g in groups:
         arr = "ARRAY[" + ",".join(q(m) for m in g["members"]) + "]"
         gnote = "driver %s; booked as one unit, never preempts" % g["driver"]

@@ -29,7 +29,7 @@ import argparse, datetime as dt, json, logging, os, shutil, signal, socket, subp
 from pathlib import Path
 from typing import Any, Optional
 
-VERSION = "gpub-agent 1.0"
+VERSION = "gpub-agent 2.0"
 LOCK_MAX_HOLD_H = 6.0          # stale-lock age for the optional external lockfile (same rule as the coordinator)
 SKEW_LIMIT_S = 5.0
 log = logging.getLogger("gpub-agent")
@@ -90,10 +90,22 @@ def _num(s: str) -> Optional[float]:
         return None
 
 
+def mem_available_gb() -> Optional[float]:
+    """MemAvailable from /proc/meminfo in GiB (Linux). On unified-memory machines (GB10, where nvidia-smi reports memory
+    N/A) this is the number that says whether a job fits; the coordinator's measured-memory gate reads it. None elsewhere."""
+    try:
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            if ln.startswith("MemAvailable:"):
+                return round(int(ln.split()[1]) / 1048576, 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def sample_gpu(smi: Optional[str]) -> dict:
+    out: dict[str, Any] = {"mem_avail_gb": mem_available_gb()}
     if not smi:
-        return {"error": "nvidia-smi not found"}
-    out: dict[str, Any] = {}
+        return out | {"error": "nvidia-smi not found"}
     try:
         q = subprocess.run([smi, "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw",
                             "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=15)

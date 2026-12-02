@@ -1,0 +1,34 @@
+# Changelog
+
+## 2.0 — 2026-12-01
+
+The work queue: GPUB now schedules a rolling series of jobs, not only time slots. It carries over the rules of `gpubook`,
+the single-site queue it replaces.
+
+- **`gpub submit` / `gpub queue` / `gpub dequeue`** and `POST /queue`, `GET /queue`, `POST /queue/{id}/cancel`.
+  A queued request is turned into an ordinary exclusive booking starting now when it may start, so every v1 guarantee
+  (EXCLUDE constraint, capacity trigger, leases, host-agent jobs, extensions, release on exit) applies unchanged.
+- **Strict order.** Requests are taken by priority, then age; a request never takes a GPU an earlier waiting request wants.
+- **Job chains.** `--after-ok` (start after these succeed; one failing skips the request and, in turn, its dependants)
+  and `--after-end` (start after these end, however they end).
+- **`--gpu any`.** The first free GPU in the pool set by `resources.any_order`.
+- **Start gates per resource** (all off by default): `max_temp_c` (no start at or above it), `settle_s` (quiet time after a
+  job starts there), `reserve_gb` (measured free memory minus this must cover `--need`). A gated GPU whose agent is silent
+  takes no queued work.
+- **Measured memory.** The agent reports `MemAvailable` as `gpu.mem_avail_gb`; on unified-memory machines (GB10) that is
+  what says whether a job fits beside a resident model.
+- **Multi-node jobs on a group.** `--all-members` runs the job on every member with `GPUB_RANK`, `GPUB_WORLD_SIZE` and
+  `GPUB_MASTER_ADDR`; only the driver member releases the group when its job exits.
+- `mesh.json` resources take `"gates": {...}` and `"any_order"`; `examples/mesh.two-sparks.json`.
+- Status page, `/report` and `/status` show the queue with the reason each request is waiting.
+- `sql/migration_03_queue.sql` (additive; `initdb` applies it). New gate `tests/test_queue.py` (Q1–Q13) in `run_all.py`.
+- Versions: `gpub-coordinator 2.0`, `gpub-agent 2.0`.
+
+Upgrading a v1 install: stop the coordinator, `python gpub/coordinator.py --db gpub initdb` (idempotent; adds the queue
+table and resource columns, seeds nothing new over existing rows), restart the coordinator and the agents. Nothing else
+changes until you set gates or submit to the queue.
+
+## 1.0
+
+First release: bookings with Postgres-enforced conflicts, RRULE recurrences, leases and heartbeats, host agents that run
+jobs, group ("pair") resources, signals, the status page and gpubdash.
