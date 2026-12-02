@@ -99,6 +99,43 @@ older than 6 h are treated as stale. The coordinator process must be able to rea
 **Signals.** Every state change emits a signal (`SLOT_STARTED`, `LEASE_EXPIRED`, `JOB_FAILED`, ...) with severity
 green/yellow/red and recipients; `gpub signals --follow` streams them and the web page shows the latest.
 
+## Work queue and start gates (v2)
+
+Bookings answer *who holds this GPU from 02:00 to 05:00*. The **work queue** answers *run this as soon as it is safe, after
+that job succeeds, on whichever GPU is free* — a rolling series of training runs, or any persistent job, so every box
+stays busy without anyone picking times.
+
+```bash
+gpub submit --name train-8b  --gpu any --need 35G --for 45m --job 'bash train.sh 8b'
+gpub submit --name score-8b  --gpu any --need 15G --for 20m --after-ok 1 --job 'bash score.sh 8b'
+gpub submit --name report    --gpu any            --for 5m  --after-end 2 --job 'bash report.sh'
+gpub submit --name train-70b --gpu spark-duo --need 180G --for 3h --all-members --job 'torchrun ... train.py'
+gpub queue                   # run order, and why each request is waiting
+gpub dequeue 3
+```
+
+Each scheduler tick takes queued requests **strictly in order** (priority, then first queued). A request never jumps ahead
+of an earlier one that wants the same GPU; it only goes first onto a GPU the earlier one can't use. It is placed — turned
+into an ordinary exclusive booking starting now, so the EXCLUDE constraint still has the last word — only when:
+
+| Check | Source | Off when |
+|---|---|---|
+| `--after-ok` requests all succeeded (one failing **skips** the chain); `--after-end` requests ended, however | queue | no `--after-*` |
+| `--gpu any` = first free GPU in the pool, in `resources.any_order` order; a group needs every member | resources | — |
+| no queued job already running on that GPU, nothing booked over `[now, now + --for)` | bookings | — |
+| GPU temperature under `resources.max_temp_c` | agent telemetry | `max_temp_c` NULL |
+| `resources.settle_s` since the last job started there (a loading model's memory shows first) | jobs | `settle_s` 0 |
+| **measured** free memory (`MemAvailable`, reported by the agent) minus `resources.reserve_gb` covers `--need` | agent telemetry | `reserve_gb` NULL |
+
+With a gate on, a GPU whose agent has not reported in `GPUB_AGENT_STALE_S` takes no queued work. Measured memory matters
+on unified-memory machines (GB10 reports memory N/A to nvidia-smi): a resident served model is simply less free memory,
+so a 35 GB job is not started next to a model holding 104 GB. A request waiting on a dependency holds no place in line.
+`--shared` places the job beside a standing shared booking (budget = `--need`). On a group, `--all-members` runs the job
+on every member with `GPUB_RANK` (driver = 0), `GPUB_WORLD_SIZE` and `GPUB_MASTER_ADDR`; only the driver releases the
+group when its job exits. A request is `done` when every expected job exited 0, `failed` otherwise. Gates are set per
+resource in `mesh.json` (`"gates": {"max_temp_c": 75, "settle_s": 600, "reserve_gb": 16}`, `"any_order": 1`; see
+`examples/mesh.two-sparks.json`). All gates default off, so a v1 mesh behaves as before.
+
 ## Quick start
 
 Requirements: Python 3.11+, PostgreSQL with the `btree_gist` extension available (it ships in the standard contrib
@@ -150,11 +187,11 @@ the bootstrap script. `examples/gpub-agent.launchd.plist` is an (untested) macOS
 
 ## API (summary)
 
-Unauthenticated, read-only: `GET /time`, `/resources`, `/status`, `/bookings`, `/bookings/{id}`, `/jobs`, `/signals`,
+Unauthenticated, read-only: `GET /time`, `/resources`, `/status`, `/bookings`, `/bookings/{id}`, `/jobs`, `/signals`, `/queue`, `/queue/{id}`,
 `/report`, `/`. Public views redact `job.env` values (keys stay visible; `job.cmd` is visible — put secrets in `--env`).
 
 Bearer token + matching source IP: `POST /bookings`, `/bookings/earliest`, `/bookings/{id}/heartbeat|release|cancel|extend|job`,
-`/signals`, `/signals/{id}/ack`, `GET /agents/{resource}/plan`, `POST /agents/{resource}/report`. Only the resource's host
+`/signals`, `/signals/{id}/ack`, `POST /queue`, `/queue/{id}/cancel`, `GET /agents/{resource}/plan`, `POST /agents/{resource}/report`. Only the resource's host
 machine may use `/agents/{resource}/*` and report jobs; heartbeat/release/extend accept the owner or the host; cancel is
 owner-only.
 
@@ -174,8 +211,8 @@ owner-only.
 
 ## Tests
 
-`python tests/run_all.py` runs four gates (core, host agent with a fake nvidia-smi and a fake Ollama, group resources, mesh tooling + dashboard route),
-about 10 minutes. **They DROP and recreate a database named `gpub_test`** and start a coordinator on `127.0.0.1:8767`
+`python tests/run_all.py` runs five gates (core, host agent with a fake nvidia-smi and a fake Ollama, group resources, mesh tooling + dashboard route,
+work queue + start gates), about 10 minutes. **They DROP and recreate a database named `gpub_test`** and start a coordinator on `127.0.0.1:8767`
 (fake Ollama on `127.0.0.1:18434`); run them where that is safe. Each gate exits non-zero on any failure.
 
 Note on T7a (RRULE across DST): it checks the next three weekly 02:00 America/Chicago occurrences against their UTC
@@ -183,7 +220,7 @@ instants computed from today's date, so it exercises an actual DST transition on
 
 ## Limitations
 
-No preemption (priority is recorded and shown, but it never bumps a booking); no topology discovery
+No preemption (priority orders the queue, but it never bumps a booking); no topology discovery
 (groups are declared by hand); GPU telemetry needs `nvidia-smi` (other vendors report no GPU fields); Postgres is required;
 times are UTC on the wire and the coordinator host's clock is the reference.
 

@@ -20,6 +20,10 @@ Stdlib-only HTTP (no third-party packages required), job-carrying bookings (--jo
   gpub signals [--follow] [--mine] [-n 50]
   gpub report [--days 7]                        the coordinator's text report
   gpub time                                     clock-skew check against the coordinator
+  gpub submit --name N [--gpu any|X|group] --need 35G --for 2h [--after-ok Q] [--after-end Q] [--priority background]
+            [--shared] [--all-members] --job '...' | -- cmd     v2 work queue: runs when safe, strictly in turn
+  gpub queue [--all]                            the work queue in run order, with why each request is waiting
+  gpub dequeue <q>                              cancel a queued request (a placed one is a booking: release/cancel it)
 
 Config: ~/.config/gpub/config.json  {"url": "http://127.0.0.1:8766", "machine": "rtxbox", "token": "<token>"}  (GPUB_CONFIG overrides)
 No third-party package is required. python-dateutil (Ubuntu ships it) enables fuzzy --at phrases; without it use ISO / HH:MM / +30m.
@@ -347,6 +351,37 @@ def cmd_jobs(a):
               f"{'cache ' if j.get('from_cache') else ''}{(j['cmd'] or '')[:50]}  {j['log_path'] or ''}")
 
 
+def cmd_submit(a):
+    """v2 work queue: run as soon as it is safe, in turn, after its dependencies, on whichever GPU is free."""
+    job = _job_payload(a)
+    if not job:
+        sys.exit("gpub submit: give --job '<shell string>' or the command after --")
+    if a.all_members:
+        job["all_members"] = True
+    p = {"name": a.name, "target": a.gpu, "mode": "shared" if a.shared else "exclusive",
+         "need_gb": parse_gb(a.need) if a.need else 0, "duration_min": parse_duration(a.for_), "priority": a.priority,
+         "after_ok": a.after_ok or [], "after_end": a.after_end or [], "job": job, "purpose": a.purpose or "", "grace_min": a.grace}
+    q = api("POST", "/queue", json=p)
+    deps = (f" after-ok {q['after_ok']}" if q.get("after_ok") else "") + (f" after-end {q['after_end']}" if q.get("after_end") else "")
+    print(f"queued q{q['id']} {q['name']} -> {q['target']} ({q['priority']}, need {q['need_gb']:g} GB, ~{q['duration_min']} min){deps}")
+
+
+def cmd_queue(a):
+    rows = api("GET", "/queue", auth=False, params={"state": None if a.all else "queued,placed", "limit": a.n})
+    if not rows:
+        print("queue empty"); return
+    for q in rows:
+        where = f"{q['placed_on']} #{q['booking_id']}" if q.get("booking_id") else f"-> {q['target']}"
+        line = f"{q['line']:>3}." if q.get("line") else "    "
+        rc = "" if q.get("exit_code") is None else f" rc={q['exit_code']}"
+        print(f"{line} q{q['id']:<5} {q['state']:9}{rc:6} {q['name'][:34]:34} {where:22} {q['priority']:11} "
+              f"{q['need_gb']:>5g} GB  {q.get('wait_reason') or ''}")
+
+
+def cmd_dequeue(a):
+    print(api("POST", f"/queue/{a.id}/cancel"))
+
+
 def cmd_time(a):
     t0 = time.time(); r = api("GET", "/time", auth=False); rtt = time.time() - t0
     srv = dt.datetime.fromisoformat(r["utc"]); skew = (srv - dt.datetime.now(dt.UTC)).total_seconds() + rtt / 2
@@ -388,8 +423,26 @@ def main():
     s = sub.add_parser("signals"); s.add_argument("--follow", action="store_true"); s.add_argument("--mine", action="store_true"); s.add_argument("-n", type=int, default=50); s.set_defaults(f=cmd_signals)
     s = sub.add_parser("report"); s.add_argument("--days", type=int, default=7); s.set_defaults(f=cmd_report)
     sub.add_parser("time").set_defaults(f=cmd_time)
+    s = sub.add_parser("submit", help="v2 work queue: run when safe, in turn, after dependencies")
+    s.add_argument("--name", required=True)
+    s.add_argument("--gpu", default="any", help="a resource, a group resource, or 'any' (the resources.any_order pool)")
+    s.add_argument("--need", metavar="GB", help="measured free memory the job needs, e.g. 35G (a group splits it evenly)")
+    s.add_argument("--for", dest="for_", required=True, help="estimate: 90m, 2h (the agent extends a running job)")
+    s.add_argument("--priority", default="background", choices=["critical", "sweep", "interactive", "background"])
+    s.add_argument("--after-ok", type=int, action="append", metavar="QID", help="start only after this request succeeds")
+    s.add_argument("--after-end", type=int, action="append", metavar="QID", help="start after this request ends, however")
+    s.add_argument("--shared", action="store_true", help="run beside a standing shared booking (budget = --need)")
+    s.add_argument("--all-members", action="store_true", help="group target: run on every member with GPUB_RANK etc.")
+    s.add_argument("--purpose", default=""); s.add_argument("--grace", type=int, default=5)
+    s.add_argument("--job"); s.add_argument("--cwd"); s.add_argument("--env", action="append", metavar="K=V")
+    s.add_argument("--on-slot-end", default="term", choices=["term", "continue"])
+    s.add_argument("--no-extend", action="store_true"); s.add_argument("--no-release-on-exit", action="store_true")
+    s.add_argument("argv", nargs=argparse.REMAINDER); s.set_defaults(f=cmd_submit)
+    s = sub.add_parser("queue", help="the work queue in run order"); s.add_argument("--all", action="store_true")
+    s.add_argument("-n", type=int, default=100); s.set_defaults(f=cmd_queue)
+    s = sub.add_parser("dequeue", help="cancel a queued request"); s.add_argument("id", type=int); s.set_defaults(f=cmd_dequeue)
     a = ap.parse_args()
-    if a.cmd in ("run", "book") and a.argv[:1] == ["--"]:
+    if a.cmd in ("run", "book", "submit") and a.argv[:1] == ["--"]:
         a.argv = a.argv[1:]
     rc = a.f(a)
     sys.exit(rc or 0)

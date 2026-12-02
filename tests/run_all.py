@@ -8,7 +8,7 @@ import subprocess, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-GATES = ["test_phase1.py", "test_agent.py", "test_pairs.py", "test_mesh.py"]
+GATES = ["test_phase1.py", "test_agent.py", "test_pairs.py", "test_mesh.py", "test_queue.py"]
 
 
 def main() -> int:
@@ -22,7 +22,7 @@ def main() -> int:
     for g, rc, secs in summary:
         print(f"{g:16} {'PASS' if rc == 0 else f'FAIL (exit {rc})':16} {secs:6.0f} s")
     failed = [g for g, rc, _ in summary if rc != 0]
-    print("GATE: " + ("PASS (phase1 + agent + pairs + mesh)" if not failed else "FAIL — " + ", ".join(failed)))
+    print("GATE: " + ("PASS (phase1 + agent + pairs + mesh + queue)" if not failed else "FAIL — " + ", ".join(failed)))
     return 1 if failed else 0
 
 
