@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1 — 2026-12-02
+
+Know when the next block is free before you book it.
+
+- **`gpub free [--gpu any|X|group] [--for 2h] [--within 2d] [-n 3] [--shared]`** and `GET /free`. Lists the next open
+  windows long enough for the job on each GPU (a group needs every member free), says which GPU opens first, and prints
+  the `gpub book --at ...` line that takes it. Read-only: it books nothing.
+- Each GPU also shows how many queued requests would take its next opening first, and a start gate (heat, settle,
+  memory, silent agent) that would hold a job right now even though the calendar is open.
+- `/report` gains "Next free 1-hour block" per GPU.
+- New gate `tests/test_free.py` (F1–F8) in `run_all.py`. `gpub-coordinator 2.1` (no schema change; agent unchanged).
+
 ## 2.0 — 2026-12-01
 
 The work queue: GPUB now schedules a rolling series of jobs, not only time slots. It carries over the rules of `gpubook`,

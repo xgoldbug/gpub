@@ -136,6 +136,27 @@ group when its job exits. A request is `done` when every expected job exited 0, 
 resource in `mesh.json` (`"gates": {"max_temp_c": 75, "settle_s": 600, "reserve_gb": 16}`, `"any_order": 1`; see
 `examples/mesh.two-sparks.json`). All gates default off, so a v1 mesh behaves as before.
 
+## Finding the next free block (v2.1)
+
+`gpub free` answers "when can I get the GPU?" without booking anything:
+
+```
+$ gpub free --for 2h
+free 2h blocks on any within 7d (times local; nothing booked):
+  spark2-gb10      Wed 12-02 16:38 -> open
+  spark1-gb10      NOW             -> Wed 12-02 21:00
+                   Thu 12-03 01:00 -> open
+next: spark1-gb10 at NOW
+book it: gpub book --gpu spark1-gb10 --at now --for 2h --purpose '...'
+```
+
+It lists the next open windows long enough for the job on each GPU (`--gpu any`, one GPU, or a group, which needs
+every member free), in time order, out to `--within` (default 7 days). `--shared` looks for room beside shared bookings.
+Each GPU also notes how many queued requests would take its next opening first, and any start gate (heat, settle, memory,
+silent agent) that would hold a job right now. Copy the `book it:` line to take the window, or `gpub submit` to let the
+queue start the job as soon as it is safe. `GET /free?resource=any&duration_min=120` returns the same as JSON, and
+`/report` shows the next free 1-hour block per GPU.
+
 ## Quick start
 
 Requirements: Python 3.11+, PostgreSQL with the `btree_gist` extension available (it ships in the standard contrib
@@ -188,7 +209,7 @@ the bootstrap script. `examples/gpub-agent.launchd.plist` is an (untested) macOS
 ## API (summary)
 
 Unauthenticated, read-only: `GET /time`, `/resources`, `/status`, `/bookings`, `/bookings/{id}`, `/jobs`, `/signals`, `/queue`, `/queue/{id}`,
-`/report`, `/`. Public views redact `job.env` values (keys stay visible; `job.cmd` is visible — put secrets in `--env`).
+`/free`, `/report`, `/`. Public views redact `job.env` values (keys stay visible; `job.cmd` is visible — put secrets in `--env`).
 
 Bearer token + matching source IP: `POST /bookings`, `/bookings/earliest`, `/bookings/{id}/heartbeat|release|cancel|extend|job`,
 `/signals`, `/signals/{id}/ack`, `POST /queue`, `/queue/{id}/cancel`, `GET /agents/{resource}/plan`, `POST /agents/{resource}/report`. Only the resource's host
@@ -211,8 +232,8 @@ owner-only.
 
 ## Tests
 
-`python tests/run_all.py` runs five gates (core, host agent with a fake nvidia-smi and a fake Ollama, group resources, mesh tooling + dashboard route,
-work queue + start gates), about 10 minutes. **They DROP and recreate a database named `gpub_test`** and start a coordinator on `127.0.0.1:8767`
+`python tests/run_all.py` runs six gates (core, host agent with a fake nvidia-smi and a fake Ollama, group resources, mesh tooling + dashboard route,
+work queue + start gates, free-time finder), about 10 minutes. **They DROP and recreate a database named `gpub_test`** and start a coordinator on `127.0.0.1:8767`
 (fake Ollama on `127.0.0.1:18434`); run them where that is safe. Each gate exits non-zero on any failure.
 
 Note on T7a (RRULE across DST): it checks the next three weekly 02:00 America/Chicago occurrences against their UTC
