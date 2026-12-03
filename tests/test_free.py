@@ -11,6 +11,11 @@ No GPU, no production database. Bookings are made through the API exactly as `gp
   F6  notes: queued requests that would take the next opening are counted; a start gate that would hold a job now is shown
   F7  read-only and API edges: nothing is booked, unknown GPU 404, bad duration 422, disabled GPU skipped, /report section
   F8  CLI: `gpub free` prints the windows and a `gpub book --at ...` line; running that line books exactly that window
+  F9  (2.1.1) a booking ending on an odd second: the window starts on the next whole minute and the book line works
+  F10 (2.1.1) --shared 20G: the book line carries --shared 20G and books beside the shared booking
+  F11 (2.1.1) a group with a disabled member is skipped; the horizon is capped at 14 days (recurring-booking expansion)
+  F12 (2.1.1) mesh_to_sql: true/false rejected as gate values; gates always written so removing them turns them off
+  F13 (2.1.1) agent: a discrete GPU reports free VRAM as mem_avail_gb (not host RAM); unified memory (N/A) reports MemAvailable
 """
 from __future__ import annotations
 import datetime as dt, json, os, re, shlex, subprocess, sys, tempfile, time
@@ -156,6 +161,12 @@ def run() -> None:
         check("F6 queued ahead: spark1 counts its own + 'any' requests, spark2 counts 'any'",
               res(b, S1)["queued_ahead"] == 2 and res(b, S2)["queued_ahead"] == 1,
               str((res(b, S1)["queued_ahead"], res(b, S2)["queued_ahead"])))
+        r = api(tok, "POST", "/queue", json={"name": "f6-duo", "target": DUO, "duration_min": 30, "job": {"cmd": "echo"}})
+        assert r.status_code == 201, r.text
+        b = free(resource="any", duration_min=60).json(); bd = free(resource=DUO, duration_min=60).json()
+        check("F6 (2.1.1) a group request counts against each member, and member requests against the group",
+              res(b, S1)["queued_ahead"] == 3 and res(b, S2)["queued_ahead"] == 2 and res(bd, DUO)["queued_ahead"] == 2,
+              str((res(b, S1)["queued_ahead"], res(b, S2)["queued_ahead"], res(bd, DUO)["queued_ahead"])))
         check("F6 gate shown when the calendar is open but a gate holds", res(b, S1).get("gate_now") == "no agent report yet"
               and "gate_now" not in res(b, S2), str((res(b, S1).get("gate_now"), res(b, S2).get("gate_now"))))
         reset()
@@ -194,6 +205,64 @@ def run() -> None:
         out3 = subprocess.run([PY, str(PKG / "cli.py"), "free", "--gpu", S1, "--for", "1h", "--within", "1h"],
                               env=env, capture_output=True, text=True)
         check("F8 nothing fits -> exit 3 and says so", out3.returncode == 3 and "nothing fits" in out3.stdout, out3.stdout[-200:])
+        reset()
+
+        # F9 odd-second end
+        odd = (dt.datetime.now(dt.UTC) + dt.timedelta(minutes=50)).replace(microsecond=0)
+        odd = odd.replace(second=23)
+        sql("""INSERT INTO bookings (resource_id, owner_machine, mode, priority, state, purpose, slot, tz, enforce, grace_min)
+               VALUES (%s,'headnode','exclusive','interactive','booked','odd end', tstzrange(now(), %s, '[)'), 'UTC','soft',0)""", S1, odd)
+        b = free(resource=S1, duration_min=60).json(); w0 = t(res(b, S1)["windows"][0]["start"])
+        check("F9 window after an odd-second end starts on the next whole minute",
+              w0.second == 0 and w0 > odd and (w0 - odd).total_seconds() < 60, str((odd, w0)))
+        out = subprocess.run([PY, str(PKG / "cli.py"), "free", "--gpu", S1, "--for", "1h"], env=env, capture_output=True, text=True)
+        line = next((x for x in out.stdout.splitlines() if x.startswith("book it: ")), "")
+        cmd = shlex.split(line[len("book it: "):].replace("'...'", "'f9'"))
+        out2 = subprocess.run([PY, str(PKG / "cli.py")] + cmd[1:], env=env, capture_output=True, text=True)
+        check("F9 the printed book line books (no 409)", out2.returncode == 0, out2.stdout[-200:] + out2.stderr[-200:])
+        reset()
+
+        # F10 shared
+        book(tok, S1, 0, 90, mode="shared", budget=20)
+        out = subprocess.run([PY, str(PKG / "cli.py"), "free", "--gpu", S1, "--for", "1h", "--shared", "20G"], env=env, capture_output=True, text=True)
+        line = next((x for x in out.stdout.splitlines() if x.startswith("book it: ")), "")
+        check("F10 --shared 20G: the book line carries --shared 20G", "--shared 20G" in line, line)
+        cmd = shlex.split(line[len("book it: "):].replace("'...'", "'f10'"))
+        out2 = subprocess.run([PY, str(PKG / "cli.py")] + cmd[1:], env=env, capture_output=True, text=True)
+        check("F10 that line books beside the shared booking", out2.returncode == 0, out2.stdout[-200:] + out2.stderr[-200:])
+        reset()
+
+        # F11 disabled member, horizon cap
+        sql("UPDATE resources SET enabled=false WHERE resource_id=%s", S1)
+        b = free(resource=DUO, duration_min=60).json()
+        check("F11 group with a disabled member -> skipped", "member disabled" in (res(b, DUO).get("skipped") or ""), str(res(b, DUO)))
+        reset()
+        b = free(resource=S2, duration_min=60, horizon_h=24 * 30).json()
+        check("F11 horizon capped at 14 days", b["horizon_h"] == 24 * 14, str(b["horizon_h"]))
+
+        # F12 mesh_to_sql
+        sys.path.insert(0, str(HERE.parent / "tools")); import mesh_to_sql as m2s
+        presets, links = m2s.load_presets()
+        mesh = json.loads((HERE.parent / "examples" / "mesh.two-sparks.json").read_text())
+        mesh["resources"][0]["gates"] = {"max_temp_c": True}
+        errs = m2s.resolve(mesh, presets, links)[3]
+        check("F12 a boolean gate value is rejected", any("max_temp_c must be a number" in e for e in errs), str(errs))
+        mesh["resources"][0].pop("gates"); mesh["resources"][0].pop("any_order")
+        _, res_, groups, errs = m2s.resolve(mesh, presets, links)
+        sqltxt = m2s.to_sql(res_, groups)
+        check("F12 no gates in mesh.json -> gates written as off", not errs and
+              "max_temp_c=NULL, settle_s=0, reserve_gb=NULL, any_order=NULL WHERE resource_id='spark2-gb10'" in sqltxt,
+              sqltxt[:300] + str(errs))
+
+        # F13 agent memory source
+        import agent as ag
+        smi = scratch / "smi-discrete"
+        smi.write_text("#!/bin/sh\ncase \"$1\" in --query-gpu*) echo '7, 50, 8192, 32768, 100';; *) : ;; esac\n"); smi.chmod(0o755)
+        g = ag.sample_gpu(str(smi))
+        check("F13 discrete GPU: mem_avail_gb = free VRAM (24 GB of 32)", g.get("mem_avail_gb") == 24.0, str(g))
+        smi.write_text("#!/bin/sh\ncase \"$1\" in --query-gpu*) echo '7, 50, [N/A], [N/A], 100';; *) : ;; esac\n")
+        g = ag.sample_gpu(str(smi))
+        check("F13 unified memory (N/A): mem_avail_gb = host MemAvailable", abs((g.get("mem_avail_gb") or -99) - ag.mem_available_gb()) < 2, str(g))
     finally:
         srv.terminate()
         try: srv.wait(10)

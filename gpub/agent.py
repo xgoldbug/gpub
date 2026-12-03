@@ -29,7 +29,7 @@ import argparse, datetime as dt, json, logging, os, shutil, signal, socket, subp
 from pathlib import Path
 from typing import Any, Optional
 
-VERSION = "gpub-agent 2.0"
+VERSION = "gpub-agent 2.1.1"
 LOCK_MAX_HOLD_H = 6.0          # stale-lock age for the optional external lockfile (same rule as the coordinator)
 SKEW_LIMIT_S = 5.0
 log = logging.getLogger("gpub-agent")
@@ -91,8 +91,8 @@ def _num(s: str) -> Optional[float]:
 
 
 def mem_available_gb() -> Optional[float]:
-    """MemAvailable from /proc/meminfo in GiB (Linux). On unified-memory machines (GB10, where nvidia-smi reports memory
-    N/A) this is the number that says whether a job fits; the coordinator's measured-memory gate reads it. None elsewhere."""
+    """MemAvailable from /proc/meminfo in GiB (Linux), None where there is no /proc. sample_gpu uses it as gpu.mem_avail_gb
+    only on unified-memory machines (GB10: nvidia-smi reports memory N/A); a discrete GPU reports free VRAM instead."""
     try:
         for ln in Path("/proc/meminfo").read_text().splitlines():
             if ln.startswith("MemAvailable:"):
@@ -116,6 +116,8 @@ def sample_gpu(smi: Optional[str]) -> dict:
             out |= {"util_pct": _num(parts[0]), "temp_c": _num(parts[1]),
                     "mem_used_gb": round(mu / 1024, 1) if mu is not None else None,
                     "mem_total_gb": round(mt / 1024, 1) if mt is not None else None, "power_w": _num(parts[4])}
+            if mu is not None and mt is not None:      # discrete GPU: what fits is free VRAM, not host RAM
+                out["mem_avail_gb"] = round((mt - mu) / 1024, 1)
         else:
             out["error"] = (q.stderr.strip() or q.stdout.strip())[:200] or f"rc={q.returncode}"
         a = subprocess.run([smi, "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"],

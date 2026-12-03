@@ -19,6 +19,11 @@ Agent telemetry and job results are written as the host agents would leave them 
   Q12 API: submit validation (unknown --after, all_members without a group), cancel queued 200, cancel placed 409,
       GET /queue run order, /report shows the queue, audit rows written, DELETE on queue refused
   Q13 shared mode runs beside a standing shared booking; exclusive waits behind it
+  Q14 (2.1.1) cancel vs place race: a cancelled request is never placed; a placed one cannot be cancelled to 'cancelled'
+  Q15 (2.1.1) junk telemetry (temp "81", mem "lots") waits with a reason; a raising queue tick does not stop bookings
+  Q16 (2.1.1) all_members: one rank failing ends the request failed and releases the whole group
+  Q17 (2.1.1) a placed request whose booking ended long ago with its job still 'running' (agent gone) resolves failed
+  Q18 (2.1.1) GET /queue?limit=-1 is not a 500
 """
 from __future__ import annotations
 import datetime as dt, json, subprocess, sys, tempfile, time
@@ -78,6 +83,13 @@ def reset_gpus():
     """End every live booking and settle every placed request so the next scenario starts clean."""
     sql("UPDATE bookings SET state='cancelled', end_reason='test_reset', ended_at=now() WHERE state IN ('booked','active')")
     sql("UPDATE queue SET state='cancelled', ended_at=now() WHERE state IN ('queued','placed')")
+
+
+def book_now(tok, rid):
+    r = api(tok, "POST", "/bookings", json={"resource_id": rid, "duration_min": 30, "purpose": "due now", "grace_min": 0,
+                                            "start": dt.datetime.now(dt.UTC).isoformat()})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
 
 
 def gates(rid, temp=None, settle=0, reserve=None, order=None):
@@ -221,7 +233,8 @@ def run() -> None:
               envs.get(S2, {}).get("GPUB_RANK") == "0" and envs.get(S1, {}).get("GPUB_RANK") == "1"
               and envs.get(S1, {}).get("GPUB_WORLD_SIZE") == "2" and envs.get(S1, {}).get("GPUB_MASTER_ADDR") == "192.168.100.11", str(envs))
         rel = {m["resource_id"]: (m["job"] or {}).get("release_on_exit", True) for m in mem}
-        check("Q9 only the driver releases the group on exit", rel.get(S2) is True and rel.get(S1) is False, str(rel))
+        check("Q9 all_members: no rank releases on exit (the driver finishing first must not cut the others off)",
+              rel.get(S2) is False and rel.get(S1) is False, str(rel))
 
         # Q10 results on the group: both ranks must exit 0
         ids = {m["resource_id"]: m for m in sql("SELECT id, resource_id FROM bookings WHERE pair_id=%s", x["booking_id"])}
@@ -229,6 +242,8 @@ def run() -> None:
         check("Q10 one rank done, other still running -> still placed", q(g)["state"] == "placed", q(g)["state"])
         job_row(ids[S1]["id"], "exited", 0); qtick()
         check("Q10 every rank exited 0 -> done", q(g)["state"] == "done", q(g)["state"])
+        live = sql("SELECT count(*) AS n FROM bookings WHERE (id=%s OR pair_id=%s) AND state IN ('booked','active')", x["booking_id"], x["booking_id"])[0]["n"]
+        check("Q10 all_members done -> the coordinator releases the whole group", live == 0, f"{live} live rows")
         reset_gpus()
         for rid in (S1, S2): gates(rid)
         gates(S2, order=1)
@@ -237,6 +252,71 @@ def run() -> None:
         check("Q10 booking ended with no job result -> failed", q(ns)["state"] == "failed" and "before its job finished" in (q(ns)["wait_reason"] or ""),
               str((q(ns)["state"], q(ns)["wait_reason"])))
         reset_gpus()
+
+        # Q14 cancel vs place race
+        for rid in (S1, S2): gates(rid)
+        gates(S2, order=1)
+        rq = submit(tok, name="q14", target=S2).json()["id"]
+        stale = sql("SELECT * FROM queue WHERE id=%s", rq)[0]          # the tick has read it as queued ...
+        api(tok, "POST", f"/queue/{rq}/cancel")                          # ... then the owner cancels ...
+        with psycopg.connect(f"dbname={DB}", row_factory=dict_row) as c:  # ... then the tick tries to place it
+            r_ = c.execute("SELECT * FROM resources WHERE resource_id=%s", (S2,)).fetchone()
+            co._place(c, stale, r_, dt.datetime.now(dt.UTC)); c.commit()
+        nb = sql("SELECT count(*) AS n FROM bookings WHERE purpose LIKE %s AND state IN ('booked','active')", f"[queue #{rq}]%")[0]["n"]
+        check("Q14 cancelled while the tick held it -> stays cancelled, no booking", q(rq)["state"] == "cancelled" and nb == 0,
+              str((q(rq)["state"], nb)))
+        rq2 = submit(tok, name="q14b", target=S2).json()["id"]; qtick()
+        r = api(tok, "POST", f"/queue/{rq2}/cancel")
+        check("Q14 cancel after placement -> 409, row stays placed", r.status_code == 409 and q(rq2)["state"] == "placed",
+              str((r.status_code, q(rq2)["state"])))
+        reset_gpus()
+
+        # Q15 junk telemetry
+        gates(S2, temp=75, reserve=16, order=1)
+        sql("""INSERT INTO telemetry (ts, resource_id, machine, gpu, busy) VALUES (now(), %s, 'spark2', %s, false)""",
+            S2, json.dumps({"temp_c": "hot", "mem_avail_gb": 100}))
+        j1 = submit(tok, name="q15", target=S2).json()["id"]; qtick()
+        check("Q15 temp 'hot' -> waits 'bad temperature reading' (no crash)", q(j1)["state"] == "queued"
+              and "bad temperature reading" in (q(j1)["wait_reason"] or ""), q(j1)["wait_reason"])
+        sql("""INSERT INTO telemetry (ts, resource_id, machine, gpu, busy) VALUES (now(), %s, 'spark2', %s, false)""",
+            S2, json.dumps({"temp_c": "40", "mem_avail_gb": "lots"}))
+        qtick()
+        check("Q15 numeric string temp accepted; mem 'lots' -> 'bad free-memory reading'",
+              "bad free-memory reading" in (q(j1)["wait_reason"] or ""), q(j1)["wait_reason"])
+        reset_gpus(); gates(S2, order=1)
+        due = book_now(tok, S1)
+        orig = co.queue_tick
+        co.queue_tick = lambda c, now=None: (_ for _ in ()).throw(RuntimeError("boom"))
+        try:
+            co.tick(DB)
+        finally:
+            co.queue_tick = orig
+        st = sql("SELECT state FROM bookings WHERE id=%s", due)[0]["state"]
+        check("Q15 a queue tick that raises does not stop a due booking from going active", st == "active", st)
+        reset_gpus()
+
+        # Q16 all_members: a rank fails -> failed + group released
+        g2 = submit(tok, name="q16-duo", target="spark-duo", job={"cmd": "torchrun x", "all_members": True}).json()["id"]; qtick()
+        x2 = q(g2)
+        ids2 = {m["resource_id"]: m for m in sql("SELECT id, resource_id FROM bookings WHERE pair_id=%s", x2["booking_id"])}
+        job_row(ids2[S2]["id"], "running"); job_row(ids2[S1]["id"], "failed", 1); qtick()
+        live2 = sql("SELECT count(*) AS n FROM bookings WHERE (id=%s OR pair_id=%s) AND state IN ('booked','active')", x2["booking_id"], x2["booking_id"])[0]["n"]
+        check("Q16 one rank failed -> request failed and the group released", q(g2)["state"] == "failed" and live2 == 0,
+              str((q(g2)["state"], live2)))
+        reset_gpus()
+
+        # Q17 agent gone: booking over, job still 'running'
+        a1 = submit(tok, name="q17", target=S2).json()["id"]; qtick()
+        b17 = q(a1)["booking_id"]; job_row(b17, "running"); end_booking(b17, "expired"); qtick()
+        check("Q17 just ended, job still running -> still placed (the agent may report)", q(a1)["state"] == "placed", q(a1)["state"])
+        sql("UPDATE bookings SET ended_at = now() - interval '2 hours' WHERE id=%s", b17); qtick()
+        check("Q17 ended long ago, no exit report -> failed", q(a1)["state"] == "failed"
+              and "never reported" in (q(a1)["wait_reason"] or ""), str((q(a1)["state"], q(a1)["wait_reason"])))
+        reset_gpus()
+
+        # Q18 limit
+        r = api(None, "GET", "/queue", params={"limit": -1})
+        check("Q18 GET /queue?limit=-1 -> 200", r.status_code == 200, str(r.status_code))
 
         # Q11 one queued job per GPU
         o1 = submit(tok, name="q11a", target=S2).json()["id"]; qtick()
