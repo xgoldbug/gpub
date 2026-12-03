@@ -62,9 +62,9 @@ def resolve(mesh: dict, presets: dict, links: dict) -> tuple[list[dict], list[di
             if k not in ("max_temp_c", "settle_s", "reserve_gb"):
                 errs.append(f"resource {rid}: unknown gate {k!r} (max_temp_c, settle_s, reserve_gb)")
         for k, v in gates.items():
-            if not isinstance(v, (int, float)) or v < 0:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
                 errs.append(f"resource {rid}: gate {k} must be a number >= 0")
-        if r.get("any_order") is not None and not isinstance(r.get("any_order"), int):
+        if r.get("any_order") is not None and (isinstance(r.get("any_order"), bool) or not isinstance(r.get("any_order"), int)):
             errs.append(f"resource {rid}: any_order must be an integer (low = tried first by --gpu any)")
         res_out.append({"id": rid, "machine": r.get("machine"), "model": model, "memory_gb": mem,
                         "budget_gb": budget, "lockfile": r.get("lockfile"), "notes": r.get("notes"),
@@ -114,7 +114,8 @@ def to_sql(resources: list[dict], groups: list[dict]) -> str:
                    f"({q(r['id'])}, {q(r['machine'])}, {q(r['model'])}, {r['budget_gb']}, {q(r['lockfile'])}, "
                    f"{q(note)}) ON CONFLICT (resource_id) DO NOTHING;")
         g = r.get("gates") or {}
-        if g or r.get("any_order") is not None:   # v2 start gates + 'any' pool (migration_03); re-applied every run
+        # v2 start gates + 'any' pool (migration_03): written on every run, so removing them from mesh.json turns them off
+        if True:
             num = lambda v: "NULL" if v is None else str(v)
             out.append(f"UPDATE resources SET max_temp_c={num(g.get('max_temp_c'))}, settle_s={int(g.get('settle_s') or 0)}, "
                        f"reserve_gb={num(g.get('reserve_gb'))}, any_order={num(r.get('any_order'))} WHERE resource_id={q(r['id'])};")

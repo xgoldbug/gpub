@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.1.1 — 2026-12-02
+
+Fixes from a code review of 2.0/2.1 (13 findings; each has a regression test).
+
+- Cancel vs placement race: a request cancelled while a tick was placing it could still run, or show `cancelled` while
+  its booking ran. Both updates now require `state='queued'`; the loser gets 409 or rolls its booking back.
+- Junk telemetry (`"temp_c": "hot"`) no longer crashes the tick; the request waits with "bad ... reading". A failing
+  queue pass can no longer stop bookings from starting and ending.
+- `--all-members`: no rank releases on exit (the driver finishing first killed the other ranks); the coordinator releases
+  the group once every rank exited, or one failed.
+- A placed request whose booking ended with the agent gone resolves `failed` instead of blocking its chain forever.
+- `gpub free`: later windows start on the next whole minute (the printed `--at` line could land inside the booking that
+  ends there); `--shared 20G` puts `--shared 20G` in the book line; a group with a disabled member is skipped; the horizon
+  is capped at 14 days (recurring bookings are expanded that far); local times use the real zone across DST.
+- Agent: on a discrete GPU, `mem_avail_gb` is free VRAM, not host RAM (unified memory still reports MemAvailable).
+- `mesh_to_sql`: gates are always written (removing them turns them off); `true`/`false` rejected as gate values.
+- `GET /queue|/jobs|/signals?limit=-1` no longer 500.
+- `gpub free` "queued ahead": a request for a pair now counts against each of its members, and member requests against the pair.
+- Versions: `gpub-coordinator 2.1.1`, `gpub-agent 2.1.1`. Gates: queue 53, free 36 (178 checks in all).
+
 ## 2.1 — 2026-12-02
 
 Know when the next block is free before you book it.

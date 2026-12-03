@@ -63,7 +63,7 @@ MIGRATIONS = [SQL_DIR / "migration_01_agents.sql", SQL_DIR / "migration_02_pairs
               SQL_DIR / "migration_03_queue.sql"]   # applied after SCHEMA, in order
 LOCK_MAX_HOLD_H = 6.0            # stale-lock age; must match the max-hold rule of any legacy tool sharing the lockfile
 PRIORITY_RANK = {"critical": 0, "sweep": 1, "interactive": 2, "background": 3}
-VERSION = "gpub-coordinator 2.1"
+VERSION = "gpub-coordinator 2.1.1"
 AGENT_STALE_S = float(os.environ.get("GPUB_AGENT_STALE_S", "300"))   # telemetry older than this -> AGENT_DOWN (yellow); env only for the gate fixture
 AGENT_SIGNAL_TYPES = {"SQUATTER_DETECTED", "OLLAMA_UNLOADED", "COORDINATOR_DEGRADED", "JOB_OVERRUN", "JOB_SLOT_END_TERM",
                       "CLOCK_SKEW", "AGENT_UP", "AGENT_NOTE", "LANE_BLOCKED"}
@@ -283,6 +283,13 @@ def _latest_telemetry(c, rid: str) -> Optional[dict]:
     return c.execute("SELECT * FROM telemetry WHERE resource_id=%s ORDER BY ts DESC LIMIT 1", (rid,)).fetchone()
 
 
+def _fnum(v) -> Optional[float]:
+    """Telemetry is posted by hosts as free-form JSON: a number, a numeric string, or junk. Junk -> None."""
+    if isinstance(v, bool): return None
+    try: return float(v)
+    except (TypeError, ValueError): return None
+
+
 def gate_reason(c, r: dict, need_gb: float, duration_min: int, now: dt.datetime, mode: str = "exclusive") -> Optional[str]:
     """Why a queued request cannot start on ordinary resource r right now, or None. Checked in this order: enabled,
     a queued job already running there, the calendar, then the start gates (agent freshness, temperature, settle, memory)."""
@@ -312,10 +319,12 @@ def gate_reason(c, r: dict, need_gb: float, duration_min: int, now: dt.datetime,
             return f"agent silent {int((now - t['ts']).total_seconds())} s"
     gpu = (t or {}).get("gpu") or {}
     if r.get("max_temp_c") is not None:
-        temp = gpu.get("temp_c")
-        if temp is None:
+        if gpu.get("temp_c") is None:
             return "no temperature reading"
-        if float(temp) >= float(r["max_temp_c"]):
+        temp = _fnum(gpu.get("temp_c"))
+        if temp is None:
+            return "bad temperature reading"
+        if temp >= float(r["max_temp_c"]):
             return f"GPU {temp:g} C (limit {float(r['max_temp_c']):g})"
     if r.get("settle_s"):
         last = c.execute("""SELECT max(x) AS t FROM (
@@ -326,10 +335,12 @@ def gate_reason(c, r: dict, need_gb: float, duration_min: int, now: dt.datetime,
         if last and (now - last).total_seconds() < r["settle_s"]:
             return f"a job just started ({int((now - last).total_seconds())} s ago, settle {r['settle_s']} s)"
     if r.get("reserve_gb") is not None:
-        avail = gpu.get("mem_avail_gb")
-        if avail is None:
+        if gpu.get("mem_avail_gb") is None:
             return "no free-memory reading"
-        usable = float(avail) - float(r["reserve_gb"])
+        avail = _fnum(gpu.get("mem_avail_gb"))
+        if avail is None:
+            return "bad free-memory reading"
+        usable = avail - float(r["reserve_gb"])
         if usable < need_gb:
             return f"needs {need_gb:g} GB, {usable:.0f} usable"
     return None
@@ -337,7 +348,7 @@ def gate_reason(c, r: dict, need_gb: float, duration_min: int, now: dt.datetime,
 
 def queue_result(c, q: dict) -> Optional[tuple[str, Optional[int], str]]:
     """For a placed request: ('done'|'failed', exit_code, note) once its job(s) finished, else None (still running)."""
-    grp = c.execute("""SELECT id, state, job FROM bookings WHERE id=%s OR pair_id=%s""",
+    grp = c.execute("""SELECT id, state, job, ended_at FROM bookings WHERE id=%s OR pair_id=%s""",
                     (q["booking_id"], q["booking_id"])).fetchall()
     members = [b for b in grp if b["id"] != q["booking_id"]]
     # a group's job runs on its member bookings (the group row only carries the request); otherwise on the booking itself
@@ -355,6 +366,10 @@ def queue_result(c, q: dict) -> Optional[tuple[str, Optional[int], str]]:
     if not live and not running:
         ended = next((b for b in grp if b["id"] == q["booking_id"]), grp[0] if grp else None)
         return "failed", None, f"booking ended ({(ended or {}).get('state')}) before its job finished"
+    if not live and running:
+        last = max((b["ended_at"] for b in grp if b["ended_at"]), default=None)
+        if last and (dt.datetime.now(dt.UTC) - last).total_seconds() > 2 * AGENT_STALE_S:
+            return "failed", None, "booking ended and the agent never reported the job's exit"
     return None
 
 
@@ -371,6 +386,11 @@ def queue_tick(c, now: Optional[dt.datetime] = None) -> None:
             emit(c, type_="QUEUE_DONE" if st == "done" else "QUEUE_FAILED", severity="green" if st == "done" else "yellow",
                  booking_id=q["booking_id"], resource_id=q["placed_on"], to=[q["owner_machine"], "*"],
                  message=f"queue #{q['id']} {q['name']} {st} on {q['placed_on']}" + (f": {note}" if note else ""))
+            if (q.get("job") or {}).get("all_members"):   # no rank releases on exit; the group ends here, as one
+                g = c.execute("""SELECT b.*, r.gpu_lock_path FROM bookings b JOIN resources r USING (resource_id)
+                                  WHERE b.id=%s AND b.state IN ('booked','active')""", (q["booking_id"],)).fetchone()
+                if g:
+                    _end(c, g, "released", "all_ranks_exited" if st == "done" else "rank_failed")
     c.commit()
 
     allq = {q["id"]: q for q in c.execute("SELECT id, state FROM queue").fetchall()}
@@ -441,6 +461,10 @@ def _wait(c, q: dict, reason: str) -> None:
         c.execute("UPDATE queue SET wait_reason=%s WHERE id=%s", (reason[:300], q["id"]))
 
 
+class _QueueRowGone(Exception):
+    """The request stopped being 'queued' (cancelled) between reading it and placing it."""
+
+
 def _place(c, q: dict, r: dict, now: dt.datetime) -> bool:
     """Turn request q into an ordinary booking on r starting now. The EXCLUDE constraint / capacity trigger still decide."""
     start = now.replace(microsecond=0)
@@ -457,13 +481,17 @@ def _place(c, q: dict, r: dict, now: dt.datetime) -> bool:
                  start, end, json.dumps(q["job"]), q["grace_min"])).fetchone()
             if r.get("members"):
                 pair_members_insert(c, row, r)
-            c.execute("""UPDATE queue SET state='placed', booking_id=%s, placed_on=%s, placed_at=now(), wait_reason=NULL
-                          WHERE id=%s""", (row["id"], r["resource_id"], q["id"]))
+            if not c.execute("""UPDATE queue SET state='placed', booking_id=%s, placed_on=%s, placed_at=now(), wait_reason=NULL
+                                 WHERE id=%s AND state='queued' RETURNING id""", (row["id"], r["resource_id"], q["id"])).fetchone():
+                raise _QueueRowGone()          # rolls the booking back with the savepoint
+
             emit(c, type_="QUEUE_PLACED", severity="green", resource_id=r["resource_id"], booking_id=row["id"],
                  to=[q["owner_machine"], "*"],
                  message=f"queue #{q['id']} {q['name']} placed on {r['resource_id']} as booking #{row['id']} "
                          f"({mode}, {q['duration_min']} min estimate, need {float(q['need_gb']):g} GB)")
         return True
+    except _QueueRowGone:
+        return True                            # nothing placed; the GPU stays claimed for this pass only
     except (pgerr.ExclusionViolation, pgerr.RaiseException, pgerr.CheckViolation, pgerr.ForeignKeyViolation) as e:
         _wait(c, q, f"{r['resource_id']}: {str(e).splitlines()[0][:200]}")
         return False
@@ -482,6 +510,11 @@ def free_windows(c, rid: str, duration_min: int, now: dt.datetime, horizon_h: in
     if not r["enabled"]:
         out["skipped"] = "disabled"; return out
     rids = [rid] + list(r.get("members") or [])
+    if r.get("members"):
+        off = [x["resource_id"] for x in c.execute("SELECT resource_id FROM resources WHERE resource_id = ANY(%s) AND NOT enabled",
+                                                   (list(r["members"]),)).fetchall()]
+        if off:
+            out["skipped"] = f"member disabled: {', '.join(off)}"; return out
     horizon = now + dt.timedelta(hours=horizon_h)
     clash_modes = ["exclusive", "shared"] if mode == "exclusive" else ["exclusive"]
     busy = c.execute("""SELECT lower(slot) AS s, upper(slot) AS e FROM bookings
@@ -489,15 +522,26 @@ def free_windows(c, rid: str, duration_min: int, now: dt.datetime, horizon_h: in
                            AND slot && tstzrange(%s,%s,'[)') ORDER BY lower(slot)""",
                      (rids, clash_modes, now, horizon)).fetchall()
     need = dt.timedelta(minutes=duration_min)
+
+    def at(t):   # a later window starts on the next whole minute, so the printed `--at HH:MM` never lands inside the
+        if t <= now or (t.second == 0 and t.microsecond == 0):   # booking that ends at HH:MM:ss
+            return t
+        return t.replace(second=0, microsecond=0) + dt.timedelta(minutes=1)
     cursor = now
     for b in busy:
-        if b["s"] > cursor and b["s"] - cursor >= need:
-            out["windows"].append({"start": cursor, "end": b["s"]})
+        st = at(cursor)
+        if b["s"] > st and b["s"] - st >= need:
+            out["windows"].append({"start": st, "end": b["s"]})
             if len(out["windows"]) >= limit: break
         cursor = max(cursor, b["e"])
-    if len(out["windows"]) < limit and cursor < horizon and horizon - cursor >= need:
-        out["windows"].append({"start": cursor, "end": None})
+    st = at(cursor)
+    if len(out["windows"]) < limit and st < horizon and horizon - st >= need:
+        out["windows"].append({"start": st, "end": None})
     pools = [rid] + (["any"] if r.get("any_order") is not None and not r.get("members") else [])
+    if r.get("members"):                      # a request for any member takes part of the group's next opening
+        pools += list(r["members"])
+    else:                                     # a request for a group containing this GPU takes its next opening too
+        pools += [g["resource_id"] for g in c.execute("SELECT resource_id FROM resources WHERE %s = ANY(members)", (rid,)).fetchall()]
     out["queued_ahead"] = c.execute("SELECT count(*) AS n FROM queue WHERE state='queued' AND target = ANY(%s)",
                                     (pools,)).fetchone()["n"]
     if out["windows"] and out["windows"][0]["start"] <= now:
@@ -512,7 +556,11 @@ def tick(db: str) -> None:
     with connect(db) as c:
         c.execute("SELECT set_config('gpub.actor', 'coordinator', false)")
         rrule_expand(c)
-        queue_tick(c, now)
+        try:
+            queue_tick(c, now)
+        except Exception:                     # a queue fault must never stop bookings from starting/ending below
+            c.rollback()
+            log.exception("queue tick failed; bookings continue")
         c.execute("SELECT set_config('gpub.actor', 'coordinator', false)")
 
         # 1. booked -> active at slot start (take the external lockfile first where the resource has one)
@@ -638,8 +686,9 @@ def pair_members_insert(c, pr: dict, r: dict) -> list[dict]:
     driver = next((m for m in r["members"] if hosts[m] == r["host_machine"]), r["members"][0])
     job = pr.get("job")
     # v2: job.all_members=true runs the job on EVERY member (multi-node training), driver first as rank 0. Each copy gets
-    # GPUB_RANK / GPUB_WORLD_SIZE / GPUB_MASTER_ADDR (the driver host's registered IP). Only the driver releases the group
-    # when its job exits, so a rank that finishes a moment early never cuts the others off.
+    # GPUB_RANK / GPUB_WORLD_SIZE / GPUB_MASTER_ADDR (the driver host's registered IP). No rank releases on exit (a rank that
+    # finishes a moment early, the driver included, never cuts the others off); queue_tick ends the group once every
+    # rank has exited, or one has failed.
     all_members = bool(job) and bool(job.get("all_members"))
     order = [driver] + [m for m in r["members"] if m != driver]
     master = None
@@ -654,8 +703,7 @@ def pair_members_insert(c, pr: dict, r: dict) -> list[dict]:
             mjob = dict(job)
             mjob["env"] = dict(job.get("env") or {}) | {"GPUB_RANK": str(order.index(mid)), "GPUB_WORLD_SIZE": str(len(order)),
                                                          "GPUB_MASTER_ADDR": master or ""}
-            if mid != driver:
-                mjob["release_on_exit"] = False
+            mjob["release_on_exit"] = False
         row = c.execute(
             """INSERT INTO bookings (resource_id, owner_machine, mode, priority, state, purpose, slot, tz, pair_id, job,
                  enforce, grace_min)
@@ -1103,10 +1151,11 @@ def build_app(db: str):
     def free(resource: str = "any", duration_min: int = 60, horizon_h: int = 168, limit: int = 3,
              mode: str = "exclusive"):
         """When is the next block of duration_min free? resource = a GPU, a group, or 'any' (the any_order pool,
-        else every enabled single GPU). Books nothing; to take a window, `gpub book --at <start>`."""
+        else every enabled single GPU). Books nothing; to take a window, `gpub book --at <start>`. The horizon is capped
+        at 14 days, the distance recurring bookings are expanded ahead (beyond it a recurring slot would look free)."""
         if duration_min <= 0 or duration_min > 7 * 24 * 60: raise HTTPException(422, "duration_min must be 1..10080")
         if mode not in ("exclusive", "shared"): raise HTTPException(422, "mode must be exclusive or shared")
-        horizon_h = max(1, min(horizon_h, 24 * 31)); limit = max(1, min(limit, 20))
+        horizon_h = max(1, min(horizon_h, 24 * 14)); limit = max(1, min(limit, 20))
         now = dt.datetime.now(dt.UTC).replace(microsecond=0)
         with conn() as c:
             if resource == "any":
@@ -1179,7 +1228,7 @@ def build_app(db: str):
     def queue_list(state: Optional[str] = None, limit: int = 100):
         q = "SELECT * FROM queue WHERE true"; args: list[Any] = []
         if state: q += " AND state = ANY(%s)"; args.append(state.split(","))
-        q += " ORDER BY (state IN ('queued','placed')) DESC, id DESC LIMIT %s"; args.append(min(limit, 500))
+        q += " ORDER BY (state IN ('queued','placed')) DESC, id DESC LIMIT %s"; args.append(max(1, min(limit, 500)))
         with conn() as c:
             out = [queue_json(x) for x in c.execute(q, args).fetchall()]
         live = sorted((x for x in out if x["state"] == "queued"), key=lambda x: (PRIORITY_RANK.get(x["priority"], 9), x["id"]))
@@ -1204,7 +1253,12 @@ def build_app(db: str):
             if q["state"] != "queued":
                 raise HTTPException(409, f"queue #{qid} is {q['state']}" + (f"; it runs as booking #{q['booking_id']}" if q["booking_id"] else ""))
             c.execute("SELECT set_config('gpub.actor', %s, true)", (m["machine"],))
-            c.execute("UPDATE queue SET state='cancelled', ended_at=now(), wait_reason='cancelled by owner' WHERE id=%s", (qid,))
+            if not c.execute("""UPDATE queue SET state='cancelled', ended_at=now(), wait_reason='cancelled by owner'
+                                 WHERE id=%s AND state='queued' RETURNING id""", (qid,)).fetchone():
+                c.rollback()                   # placed meanwhile: it is a booking now
+                now_q = c.execute("SELECT state, booking_id FROM queue WHERE id=%s", (qid,)).fetchone()
+                raise HTTPException(409, f"queue #{qid} is {now_q['state']}"
+                                         + (f"; it runs as booking #{now_q['booking_id']}" if now_q["booking_id"] else ""))
             emit(c, type_="QUEUE_CANCELLED", severity="green", from_machine=m["machine"], to=["*"],
                  message=f"queue #{qid} {q['name']} cancelled by {m['machine']}")
             c.commit()
@@ -1216,7 +1270,7 @@ def build_app(db: str):
         args: list[Any] = []
         if resource: q += " AND b.resource_id=%s"; args.append(resource)
         if state: q += " AND j.state = ANY(%s)"; args.append(state.split(","))
-        q += " ORDER BY j.id DESC LIMIT %s"; args.append(min(limit, 500))
+        q += " ORDER BY j.id DESC LIMIT %s"; args.append(max(1, min(limit, 500)))
         with conn() as c:
             return [to_json(j) for j in c.execute(q, args).fetchall()]
 
@@ -1227,7 +1281,7 @@ def build_app(db: str):
         if machine: q += " AND (%s = ANY(to_machines) OR '*' = ANY(to_machines))"; args.append(machine)
         if severity: q += " AND severity = ANY(%s)"; args.append(severity.split(","))
         if since: q += " AND ts > %s"; args.append(since)
-        q += " ORDER BY ts DESC LIMIT %s"; args.append(min(limit, 500))
+        q += " ORDER BY ts DESC LIMIT %s"; args.append(max(1, min(limit, 500)))
         with conn() as c:
             return [to_json(s) for s in c.execute(q, args).fetchall()]
 

@@ -24,7 +24,7 @@ Stdlib-only HTTP (no third-party packages required), job-carrying bookings (--jo
             [--shared] [--all-members] --job '...' | -- cmd     v2 work queue: runs when safe, strictly in turn
   gpub queue [--all]                            the work queue in run order, with why each request is waiting
   gpub dequeue <q>                              cancel a queued request (a placed one is a booking: release/cancel it)
-  gpub free [--gpu any|X|group] [--for 2h] [--within 2d] [-n 3]
+  gpub free [--gpu any|X|group] [--for 2h] [--within 2d] [-n 3] [--shared 20G]
             when is the next free block? lists open windows per GPU and the `gpub book --at ...` line to take one (books nothing)
 
 Config: ~/.config/gpub/config.json  {"url": "http://127.0.0.1:8766", "machine": "rtxbox", "token": "<token>"}  (GPUB_CONFIG overrides)
@@ -94,6 +94,14 @@ def local_tz_name() -> str:
         return tgt.split("zoneinfo/", 1)[1]
     except Exception:
         return "UTC"
+
+
+try:     # a real zone (not today's fixed offset), so times after a DST change print correctly
+    from zoneinfo import ZoneInfo
+    if local_tz_name() != "UTC" or dt.datetime.now().astimezone().utcoffset() == dt.timedelta(0):
+        LOCAL_TZ = ZoneInfo(local_tz_name())
+except Exception:
+    pass
 
 
 def fmt_local(iso: str) -> str:
@@ -390,8 +398,9 @@ def cmd_free(a):
     within = parse_duration(a.within) if a.within else 7 * 1440
     r = api("GET", "/free", auth=False, params={"resource": a.gpu, "duration_min": dur, "horizon_h": max(1, -(-within // 60)),
                                                 "limit": a.n, "mode": "shared" if a.shared else "exclusive"})
+    shown = f"{r['horizon_h'] // 24}d" if r["horizon_h"] % 24 == 0 else f"{r['horizon_h']}h"
     now = dt.datetime.fromisoformat(r["now"])
-    print(f"free {a.for_} blocks on {a.gpu} within {a.within or '7d'} (times local; nothing booked):")
+    print(f"free {a.for_} blocks on {a.gpu} within {shown} (times local; nothing booked):")
     for x in r["resources"]:
         if x.get("skipped"):
             print(f"  {x['resource_id']:16} skipped: {x['skipped']}"); continue
@@ -412,7 +421,8 @@ def cmd_free(a):
         st = dt.datetime.fromisoformat(n["start"])
         at = "now" if st <= now else dt.datetime.fromisoformat(n["start"]).astimezone(LOCAL_TZ).strftime("%Y-%m-%dT%H:%M")
         print(f"next: {n['resource_id']} at {'NOW' if at == 'now' else fmt_local(n['start'])}")
-        print(f"book it: gpub book --gpu {n['resource_id']} --at {at} --for {a.for_} --purpose '...'")
+        shared = f" --shared {a.shared}" if a.shared else ""
+        print(f"book it: gpub book --gpu {n['resource_id']} --at {at} --for {a.for_}{shared} --purpose '...'")
     else:
         print("next: nothing fits in that window")
         return 3
@@ -480,7 +490,8 @@ def main():
     s.add_argument("--gpu", default="any", help="a GPU, a group, or 'any' (default)")
     s.add_argument("--for", dest="for_", default="1h", help="block length: 90m, 2h, 1d (default 1h)")
     s.add_argument("--within", help="search this far ahead (default 7d)")
-    s.add_argument("--shared", action="store_true", help="fit beside shared bookings (only exclusive ones block)")
+    s.add_argument("--shared", metavar="GB", help="shared mode with this budget, e.g. 20G: fit beside shared bookings "
+                                                  "(only exclusive ones block; the budget is checked when you book)")
     s.add_argument("-n", type=int, default=3, help="windows per GPU (default 3)")
     s.set_defaults(f=cmd_free)
     s = sub.add_parser("dequeue", help="cancel a queued request"); s.add_argument("id", type=int); s.set_defaults(f=cmd_dequeue)
