@@ -141,7 +141,7 @@ def phase2() -> None:
         st = wait_for(lambda: (lambda s: s if s["gpu"] and s["agent"] else None)(
             [r for r in api(None, "GET", "/status").json()["resources"] if r["resource"]["resource_id"] == RES][0]), 15)
         check("P2 telemetry reaches /status (fake GB10: util 7, mem N/A -> null)",
-              bool(st) and st["gpu"].get("util_pct") == 7 and st["gpu"].get("mem_used_gb") is None and st["agent"].get("version") == "gpub-agent 2.1.1",
+              bool(st) and st["gpu"].get("util_pct") == 7 and st["gpu"].get("mem_used_gb") is None and st["agent"].get("version") == "gpub-agent 2.1.2",
               json.dumps(st and {k: st["gpu"].get(k) for k in ("util_pct", "temp_c", "mem_used_gb", "power_w")}))
         r = api(tok_head, "GET", "/agents/rtxbox-5090/plan")
         check("P2 /agents/<res>/plan refused for a non-host machine (403)", r.status_code == 403, r.text[:100])
@@ -179,6 +179,13 @@ def phase2() -> None:
         hb = wait_for(lambda: (lambda b: b if (b["lease"] or {}).get("heartbeats", 0) >= 2 else None)(booking(A)), 15)
         check("P2 host agent heartbeats a booking it does NOT own (owner rtxbox, host headnode)", bool(hb),
               f"heartbeats={(hb or booking(A))['lease'] and (hb or booking(A))['lease'].get('heartbeats')}")
+        # 2.1.2: the yield happens once per booking; a model the booking loads during its own slot is left alone
+        FakeOllama.state["loaded"] = ["owner-model:1b"]
+        time.sleep(POLL * 2 + 1)
+        check("T8b (2.1.2) a model loaded during the booking's own slot is NOT unloaded (yield is once per booking)",
+              FakeOllama.state["loaded"] == ["owner-model:1b"] and "owner-model:1b" not in FakeOllama.state["unloads"],
+              f"unloads={FakeOllama.state['unloads']} loaded={FakeOllama.state['loaded']}")
+        FakeOllama.state["loaded"] = []
         r = api(tok_head, "POST", f"/bookings/{A}/cancel")
         check("P2 cancel stays owner-only (host gets 403)", r.status_code in (403, 409), f"{r.status_code} {r.text[:80]}")
         # T4 squatter
@@ -272,7 +279,7 @@ def phase2() -> None:
         rows = api(None, "GET", "/jobs", params={"resource": RES}).json()
         check("P2 GET /jobs lists the job rows", len(rows) >= 4 and {r_["state"] for r_ in rows} >= {"killed", "exited"}, f"{len(rows)} rows: {[r_['state'] for r_ in rows]}")
         rep = httpx.get(URL + "/report", timeout=20).text
-        check("P2 /report carries agent telemetry + jobs summary", "agent headnode gpub-agent 2.1.1" in rep and "jobs:" in rep, rep[:0])
+        check("P2 /report carries agent telemetry + jobs summary", "agent headnode gpub-agent 2.1.2" in rep and "jobs:" in rep, rep[:0])
     finally:
         for p in (agent, squat):
             if p and p.poll() is None:

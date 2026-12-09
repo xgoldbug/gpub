@@ -29,7 +29,7 @@ import argparse, datetime as dt, json, logging, os, shutil, signal, socket, subp
 from pathlib import Path
 from typing import Any, Optional
 
-VERSION = "gpub-agent 2.1.1"
+VERSION = "gpub-agent 2.1.2"
 LOCK_MAX_HOLD_H = 6.0          # stale-lock age for the optional external lockfile (same rule as the coordinator)
 SKEW_LIMIT_S = 5.0
 log = logging.getLogger("gpub-agent")
@@ -426,7 +426,11 @@ class Agent:
             in_slot = start <= now < end
             exclusive = b["mode"] == "exclusive"
             # Ollama yield before an exclusive slot (the only "enforcement" action in v1; it is a request to Ollama, not a kill)
-            if exclusive and b["state"] in ("booked", "active") and (start - now).total_seconds() <= self.a.unload_lead and now < end:
+            # ONCE per booking, the first time its slot is within --unload-lead: whatever the booking then loads is its own.
+            # (Up to 2.1.1 this ran on every poll for the whole slot and kept unloading the booking owner's model.)
+            if (exclusive and b["state"] in ("booked", "active") and (start - now).total_seconds() <= self.a.unload_lead and now < end
+                    and bid not in self.st["unloaded_for"]):
+                self.st["unloaded_for"] = (self.st["unloaded_for"] + [bid])[-500:]
                 loaded = [m["name"] for m in oll.get("loaded", []) if m.get("name")]
                 if loaded and not self.a.dry:
                     done = [m for m in loaded if ollama_unload(self.a.ollama, m, self.a.timeout)]

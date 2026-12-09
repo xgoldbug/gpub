@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.2 — 2026-12-08
+
+- Agent: the Ollama yield before an exclusive slot now happens once per booking, the first time the slot is within
+  `--unload-lead`. Up to 2.1.1 it ran on every poll for the whole slot, so a model the booking's own job loaded was
+  unloaded again every poll interval. Regression check T8b in `tests/test_agent.py`.
+- Versions: `gpub-agent 2.1.2` (coordinator, CLI and schema unchanged; restart the agents to pick it up).
+
 ## 2.1.1 — 2026-12-02
 
 Fixes from a code review of 2.0/2.1 (13 findings; each has a regression test).
