@@ -13,7 +13,7 @@ No GPU, no production database. Bookings are made through the API exactly as `gp
   F8  CLI: `gpub free` prints the windows and a `gpub book --at ...` line; running that line books exactly that window
   F9  (2.1.1) a booking ending on an odd second: the window starts on the next whole minute and the book line works
   F10 (2.1.1) --shared 20G: the book line carries --shared 20G and books beside the shared booking
-  F11 (2.1.1) a group with a disabled member is skipped; the horizon is capped at 14 days (recurring-booking expansion)
+  F11 (2.1.1) a group with a disabled member is skipped; the horizon is capped at 21 days in 2.2 (recurring-booking expansion)
   F12 (2.1.1) mesh_to_sql: true/false rejected as gate values; gates always written so removing them turns them off
   F13 (2.1.1) agent: a discrete GPU reports free VRAM as mem_avail_gb (not host RAM); unified memory (N/A) reports MemAvailable
 """
@@ -238,7 +238,7 @@ def run() -> None:
         check("F11 group with a disabled member -> skipped", "member disabled" in (res(b, DUO).get("skipped") or ""), str(res(b, DUO)))
         reset()
         b = free(resource=S2, duration_min=60, horizon_h=24 * 30).json()
-        check("F11 horizon capped at 14 days", b["horizon_h"] == 24 * 14, str(b["horizon_h"]))
+        check("F11 horizon capped at 21 days (2.2; was 14)", b["horizon_h"] == 24 * co.HORIZON_DAYS == 24 * 21, str(b["horizon_h"]))
 
         # F12 mesh_to_sql
         sys.path.insert(0, str(HERE.parent / "tools")); import mesh_to_sql as m2s

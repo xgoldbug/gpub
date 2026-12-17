@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.2 — 2026-12-17
+
+Each GPU says what it has; a queued job says what it needs. `--gpu any` now means "any GPU that can run this".
+
+- **Capabilities.** The host agent reports what its GPU has every `--caps-every` seconds (default 300): `ollama` and
+  `ollama:<model>` for each model in local Ollama (`:latest` dropped), `<PREFIX>/<name>` for each subfolder of a
+  `--cap-dir PREFIX=DIR`, and each `--cap NAME`. Admins can add fixed entries in `resources.caps`. Migration 05 (additive).
+- **`gpub submit --needs CAP[,CAP]`** (repeatable; `needs` in `POST /queue`, at most 20). The queue only places the job
+  on a GPU with every entry. Unmet needs hold no place in line, so they never idle a GPU; the wait reason names each GPU
+  and what it lacks. A group needs every member to have every entry. A silent agent's list does not count.
+- **`gpub caps [--gpu X]`**, a `has` line in `gpub status`, `caps`/`caps_note` in `GET /status`, `gpub queue --needs`.
+- **`gpub free --needs ...`** (`needs=` on `GET /free`) leaves out GPUs that lack one and lists why.
+- **Horizon 14 → 21 days**: recurring bookings are written 21 days ahead, and `gpub free` searches up to 21 days.
+- Agent 2.1.2 fix folded in: Ollama is unloaded once per exclusive booking, not on every poll for the whole slot
+  (it kept unloading the model the booking itself had loaded).
+- Compatible both ways: a 2.1 agent reports no list (requests without `--needs` behave as before); a 2.1 CLI keeps working.
+- Versions: `gpub-coordinator 2.2`, `gpub-agent 2.2`. New gate: caps (24 checks).
+
+
 ## 2.1.2 — 2026-12-08
 
 - Agent: the Ollama yield before an exclusive slot now happens once per booking, the first time the slot is within

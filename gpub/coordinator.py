@@ -60,14 +60,17 @@ HERE = Path(__file__).resolve().parent
 SQL_DIR = HERE.parent / "sql"
 SCHEMA = SQL_DIR / "schema.sql"
 MIGRATIONS = [SQL_DIR / "migration_01_agents.sql", SQL_DIR / "migration_02_pairs.sql",
-              SQL_DIR / "migration_03_queue.sql"]   # applied after SCHEMA, in order
+              SQL_DIR / "migration_03_queue.sql", SQL_DIR / "migration_05_caps.sql"]   # applied after SCHEMA, in order
+              # (migration_04_audit_chain.sql is applied by hand where wanted; nothing here depends on it)
 LOCK_MAX_HOLD_H = 6.0            # stale-lock age; must match the max-hold rule of any legacy tool sharing the lockfile
 PRIORITY_RANK = {"critical": 0, "sweep": 1, "interactive": 2, "background": 3}
-VERSION = "gpub-coordinator 2.1.1"
+VERSION = "gpub-coordinator 2.2"
 AGENT_STALE_S = float(os.environ.get("GPUB_AGENT_STALE_S", "300"))   # telemetry older than this -> AGENT_DOWN (yellow); env only for the gate fixture
 AGENT_SIGNAL_TYPES = {"SQUATTER_DETECTED", "OLLAMA_UNLOADED", "COORDINATOR_DEGRADED", "JOB_OVERRUN", "JOB_SLOT_END_TERM",
                       "CLOCK_SKEW", "AGENT_UP", "AGENT_NOTE", "LANE_BLOCKED"}
 EXTEND_MAX_MIN = 240             # one extension request may not exceed this
+HORIZON_DAYS = 21                # recurring bookings are written this far ahead; `free` searches no further (2.1.1: 14)
+NEED_MAX = 20                    # entries per queue request's needs
 
 log = logging.getLogger("gpub")
 
@@ -229,7 +232,7 @@ def signal_exists(c, type_: str, booking_id: int) -> bool:
 
 
 # ------------------------------------------------------------------ scheduler loop
-def rrule_expand(c: psycopg.Connection, horizon_days: int = 14) -> None:
+def rrule_expand(c: psycopg.Connection, horizon_days: int = HORIZON_DAYS) -> None:
     """Materialise occurrences of 'template' bookings into child 'booked' rows, in the owner's tz."""
     from dateutil.rrule import rrulestr
     now = dt.datetime.now(dt.UTC)
@@ -288,6 +291,47 @@ def _fnum(v) -> Optional[float]:
     if isinstance(v, bool): return None
     try: return float(v)
     except (TypeError, ValueError): return None
+
+
+def _cap_norm(x: str) -> str:
+    """'ollama:qwen3:8b' and 'ollama:qwen3:8b:latest' are the same; Ollama's implied ':latest' tag is dropped."""
+    x = x.strip()
+    return x[:-7] if x.startswith("ollama:") and x.endswith(":latest") else x
+
+
+def resource_caps(c, r: dict, now: dt.datetime, t: Optional[dict] = None) -> tuple[set[str], Optional[str]]:
+    """What resource r has: resources.caps (fixed) plus the caps in its agent's latest report while that report is fresh.
+    Returns (caps, note); note says why the agent's part is unknown (no report, silent, or an agent older than 2.2)."""
+    caps = {_cap_norm(x) for x in (r.get("caps") or [])}
+    t = t if t is not None else _latest_telemetry(c, r["resource_id"])
+    if not t:
+        return caps, "no agent report yet"
+    age = (now - t["ts"]).total_seconds()
+    if age > AGENT_STALE_S:
+        return caps, f"agent silent {int(age)} s"
+    reported = (t.get("agent") or {}).get("caps")
+    if not isinstance(reported, list):
+        return caps, "agent does not report capabilities (older than 2.2)"
+    return caps | {_cap_norm(x) for x in reported if isinstance(x, str)}, None
+
+
+def needs_reason(c, r: dict, needs: list[str], now: dt.datetime) -> Optional[str]:
+    """Why resource r cannot satisfy needs, or None. A group needs every member to have every entry."""
+    if not needs:
+        return None
+    members = list(r.get("members") or [])
+    if members:
+        why = []
+        for m in members:
+            mr = c.execute("SELECT * FROM resources WHERE resource_id=%s", (m,)).fetchone()
+            w = needs_reason(c, mr, needs, now) if mr else "unknown member"
+            if w: why.append(f"{m} {w}")
+        return "; ".join(why) or None
+    have, note = resource_caps(c, r, now)
+    lack = [n for n in needs if _cap_norm(n) not in have]
+    if not lack:
+        return None
+    return f"lacks {', '.join(lack)}" + (f" ({note})" if note else "")
 
 
 def gate_reason(c, r: dict, need_gb: float, duration_min: int, now: dt.datetime, mode: str = "exclusive") -> Optional[str]:
@@ -426,6 +470,12 @@ def queue_tick(c, now: Optional[dt.datetime] = None) -> None:
             _wait(c, q, f"unknown target {q['target']!r}"); continue
         if not want:
             _wait(c, q, "no resource is in the 'any' pool (resources.any_order)"); continue
+        needs = list(q.get("needs") or [])
+        if needs:   # a GPU that lacks a need is not a candidate; like a dependency, unmet needs hold no place in line
+            lacking = {rid: needs_reason(c, resources[rid], needs, now) for rid in want}
+            want = [rid for rid in want if not lacking[rid]]
+            if not want:
+                _wait(c, q, "; ".join(f"{k}: {v}" for k, v in lacking.items())); continue
 
         tr = resources.get(want[0]) if len(want) == 1 else None
         if tr and tr.get("members"):                      # a group: every member must pass, need split evenly
@@ -844,13 +894,15 @@ def build_app(db: str):
                                           "ollama": t["ollama"]}
                 agent = (t["agent"] or {}) | {"machine": t["machine"], "last_report": t["ts"].isoformat(), "age_s": round(age),
                                               "stale": age > AGENT_STALE_S}
+            have, cap_note = resource_caps(c, r, now, t) if not r.get("members") else (set(r.get("caps") or []), None)
             jobs = c.execute("""SELECT j.booking_id, j.pid, j.state, j.started_at, j.from_cache FROM jobs j
                                 JOIN bookings b ON b.id=j.booking_id WHERE b.resource_id=%s AND j.state='running'
                                 ORDER BY j.started_at""", (r["resource_id"],)).fetchall()
             out.append({"resource": to_json(r), "active": [to_json(a) for a in active],
                         "next": [to_json(n) for n in nxt],
                         "shared_in_use_gb": float(sum((a["vram_budget_gb"] or 0) for a in active)),
-                        "external_lock": lock, "gpu": gpu, "agent": agent, "jobs_running": [to_json(j) for j in jobs]})
+                        "external_lock": lock, "gpu": gpu, "agent": agent, "jobs_running": [to_json(j) for j in jobs],
+                        "caps": sorted(have), "caps_note": cap_note})
         return out
 
     @app.get("/status")
@@ -1149,13 +1201,16 @@ def build_app(db: str):
     # ---- v2.1 free-time finder (read-only)
     @app.get("/free")
     def free(resource: str = "any", duration_min: int = 60, horizon_h: int = 168, limit: int = 3,
-             mode: str = "exclusive"):
+             mode: str = "exclusive", needs: str = ""):
         """When is the next block of duration_min free? resource = a GPU, a group, or 'any' (the any_order pool,
         else every enabled single GPU). Books nothing; to take a window, `gpub book --at <start>`. The horizon is capped
-        at 14 days, the distance recurring bookings are expanded ahead (beyond it a recurring slot would look free)."""
+        at HORIZON_DAYS, the distance recurring bookings are expanded ahead (beyond it a recurring slot would look free).
+        needs = comma-separated capabilities (2.2): GPUs lacking one are left out of 'any', and listed with the reason."""
         if duration_min <= 0 or duration_min > 7 * 24 * 60: raise HTTPException(422, "duration_min must be 1..10080")
         if mode not in ("exclusive", "shared"): raise HTTPException(422, "mode must be exclusive or shared")
-        horizon_h = max(1, min(horizon_h, 24 * 14)); limit = max(1, min(limit, 20))
+        horizon_h = max(1, min(horizon_h, 24 * HORIZON_DAYS)); limit = max(1, min(limit, 20))
+        need_l = [x for x in (n.strip() for n in needs.split(",")) if x]
+        if len(need_l) > NEED_MAX: raise HTTPException(422, f"at most {NEED_MAX} needs")
         now = dt.datetime.now(dt.UTC).replace(microsecond=0)
         with conn() as c:
             if resource == "any":
@@ -1165,7 +1220,14 @@ def build_app(db: str):
                                                                               is not None else 1e9, x["resource_id"]))]
             else:
                 rids = [resource]
-            res = [free_windows(c, rid, duration_min, now, horizon_h, limit, mode) for rid in rids]
+            lacking = {}
+            if need_l:
+                for rid in rids:
+                    rr = c.execute("SELECT * FROM resources WHERE resource_id=%s", (rid,)).fetchone()
+                    if rr:
+                        w = needs_reason(c, rr, need_l, now)
+                        if w: lacking[rid] = w
+            res = [free_windows(c, rid, duration_min, now, horizon_h, limit, mode) for rid in rids if rid not in lacking]
         if len(res) == 1 and res[0].get("error"): raise HTTPException(404, res[0]["error"])
         firsts = [(x["windows"][0]["start"], i) for i, x in enumerate(res) if x.get("windows")]
         nxt = None
@@ -1176,7 +1238,7 @@ def build_app(db: str):
             x["windows"] = [{"start": w["start"].isoformat(), "end": w["end"].isoformat() if w["end"] else None}
                             for w in x.get("windows", [])]
         return {"now": now.isoformat(), "duration_min": duration_min, "horizon_h": horizon_h, "next": nxt,
-                "resources": res}
+                "resources": res, "needs": need_l, "lacking": lacking}
 
     # ---- v2 work queue
     class QueueIn(BaseModel):
@@ -1191,6 +1253,7 @@ def build_app(db: str):
         job: dict
         purpose: str = ""
         grace_min: int = Field(default=5, ge=0)
+        needs: list[str] = []                         # 2.2: capabilities the GPU must have (see migration_05)
 
     def queue_json(q: dict, public: bool = True) -> dict:
         d = to_json(q)
@@ -1201,6 +1264,10 @@ def build_app(db: str):
         if p.priority not in PRIORITY_RANK: raise HTTPException(422, f"priority must be one of {list(PRIORITY_RANK)}")
         if p.mode not in ("exclusive", "shared"): raise HTTPException(422, "mode must be exclusive|shared")
         if not p.job.get("cmd"): raise HTTPException(422, "job.cmd is required")
+        needs = list(dict.fromkeys(_cap_norm(x) for x in p.needs if x and x.strip()))
+        if len(needs) > NEED_MAX: raise HTTPException(422, f"at most {NEED_MAX} needs")
+        if any(len(x) > 200 or any(ch.isspace() for ch in x) or "," in x for x in needs):
+            raise HTTPException(422, "a need is one word up to 200 characters (no spaces or commas)")
         with conn() as c:
             if p.target != "any":
                 r = c.execute("SELECT * FROM resources WHERE resource_id=%s", (p.target,)).fetchone()
@@ -1215,12 +1282,13 @@ def build_app(db: str):
             c.execute("SELECT set_config('gpub.actor', %s, true)", (m["machine"],))
             row = c.execute(
                 """INSERT INTO queue (owner_machine, name, target, mode, need_gb, duration_min, priority, after_ok, after_end,
-                     job, purpose, grace_min) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                     job, purpose, grace_min, needs) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                 (m["machine"], p.name, p.target, p.mode, p.need_gb, p.duration_min, p.priority, p.after_ok, p.after_end,
-                 json.dumps(p.job), p.purpose, p.grace_min)).fetchone()
+                 json.dumps(p.job), p.purpose, p.grace_min, needs)).fetchone()
             emit(c, type_="QUEUE_SUBMITTED", severity="green", from_machine=m["machine"], to=["*"],
                  message=f"queue #{row['id']} {p.name} -> {p.target} ({p.priority}, {p.need_gb:g} GB, {p.duration_min} min)"
-                         + (f" after-ok {p.after_ok}" if p.after_ok else "") + (f" after-end {p.after_end}" if p.after_end else ""))
+                         + (f" after-ok {p.after_ok}" if p.after_ok else "") + (f" after-end {p.after_end}" if p.after_end else "")
+                         + (f" needs {','.join(needs)}" if needs else ""))
             c.commit()
             return queue_json(row)
 

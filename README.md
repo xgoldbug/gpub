@@ -71,7 +71,7 @@ kills anything.
 The coordinator tries "now" and then each moment a live booking ends; the first insert that the database accepts wins.
 
 **Recurring bookings (RRULE).** `--every "FREQ=WEEKLY;BYDAY=TU"` stores a template; the scheduler materialises
-occurrences 14 days ahead **in the booker's IANA time zone**, so 02:00 stays 02:00 local across DST changes. An occurrence
+occurrences 21 days ahead **in the booker's IANA time zone**, so 02:00 stays 02:00 local across DST changes. An occurrence
 that cannot be placed raises a `BOOKING_CONFLICT` signal. Cancelling the template cancels its future occurrences.
 
 **Host agent and jobs.** A booking may carry a job (`--job 'cmd'` or a command after `--`). The agent on the GPU host
@@ -151,11 +151,47 @@ book it: gpub book --gpu spark1-gb10 --at now --for 2h --purpose '...'
 ```
 
 It lists the next open windows long enough for the job on each GPU (`--gpu any`, one GPU, or a group, which needs
-every member free), in time order, out to `--within` (default 7 days). `--shared` looks for room beside shared bookings.
+every member free), in time order, out to `--within` (default 7 days, at most 21: as far as recurring bookings are written). `--shared` looks for room beside shared bookings.
 Each GPU also notes how many queued requests would take its next opening first, and any start gate (heat, settle, memory,
 silent agent) that would hold a job right now. Copy the `book it:` line to take the window, or `gpub submit` to let the
 queue start the job as soon as it is safe. `GET /free?resource=any&duration_min=120` returns the same as JSON, and
 `/report` shows the next free 1-hour block per GPU.
+
+## Capabilities: what each GPU has (v2.2)
+
+`--gpu any` used to mean "the first free GPU in the pool". With several boxes that is not enough: one box has the
+Ollama model a job calls, another has the base weights it fine-tunes. In 2.2 each GPU says what it has, and a queued
+job says what it needs:
+
+```
+$ gpub caps --gpu box2-gpu
+box2-gpu
+   base/Qwen3-14B
+   ollama
+   ollama:qwen3:8b
+$ gpub submit --name eval-8b --gpu any --needs ollama:qwen3:8b --for 1h --job 'python3 eval.py'
+queued q41 eval-8b -> any (background, need 0 GB, ~60 min) needs ollama:qwen3:8b
+```
+
+The queue then places the job only on a GPU that has every entry, so `any` means "any GPU that can run this". A GPU
+that lacks a need is simply not a candidate, and a request whose needs no GPU meets waits with the reason
+(`box1-gpu: lacks ollama:qwen3:8b`) **without holding a place in line**, like a request waiting on a dependency. A group
+target needs every member to have every entry.
+
+Where the list comes from:
+
+* **The host agent** (2.2) reports it every `--caps-every` seconds (default 300): `ollama` plus `ollama:<model>` for each
+  model pulled into local Ollama (Ollama's implied `:latest` is dropped), `<PREFIX>/<name>` for each subfolder of every
+  `--cap-dir PREFIX=DIR` (e.g. `--cap-dir base=~/models/base`), and each `--cap NAME` as given. It counts only while the
+  agent's report is fresh; a silent agent's list does not.
+* **`resources.caps`**, fixed entries an admin writes (`UPDATE resources SET caps='{vllm}' WHERE ...`); always counted.
+
+`gpub status` shows a `has` line per GPU, `gpub queue --needs` prints each request's needs, and
+`gpub free --needs ollama` leaves out GPUs that lack one (and says why). A 2.1 agent reports no list: requests without
+`--needs` behave exactly as before, requests with `--needs` wait until the agent is upgraded (or `resources.caps` covers them).
+
+GPUB does not copy data between boxes: a job that runs on whichever GPU is free must fetch its own inputs and send its
+outputs home (a small rsync wrapper does it).
 
 ## Quick start
 
@@ -232,8 +268,8 @@ owner-only.
 
 ## Tests
 
-`python tests/run_all.py` runs six gates (core, host agent with a fake nvidia-smi and a fake Ollama, group resources, mesh tooling + dashboard route,
-work queue + start gates, free-time finder), about 10 minutes. **They DROP and recreate a database named `gpub_test`** and start a coordinator on `127.0.0.1:8767`
+`python tests/run_all.py` runs seven gates (core, host agent with a fake nvidia-smi and a fake Ollama, group resources, mesh tooling + dashboard route,
+work queue + start gates, free-time finder, capabilities), about 10 minutes. **They DROP and recreate a database named `gpub_test`** and start a coordinator on `127.0.0.1:8767`
 (fake Ollama on `127.0.0.1:18434`); run them where that is safe. Each gate exits non-zero on any failure.
 
 Note on T7a (RRULE across DST): it checks the next three weekly 02:00 America/Chicago occurrences against their UTC

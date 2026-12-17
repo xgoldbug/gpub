@@ -4,12 +4,17 @@
   agent.py --resource spark-a-gb10 [--poll 30] [--state-dir ~/.local/state/gpub]
            [--nvidia-smi PATH] [--ollama http://127.0.0.1:11434] [--log-dir ~/.local/state/gpub/jobs]
            [--timeout 8] [--unload-lead 90] [--extend-lead 60] [--extend-min 15] [--once] [--dry]
+           [--cap NAME ...] [--cap-dir PREFIX=DIR ...] [--caps-every 300]
 
 What it does, every --poll seconds (stdlib only: no pip on the host):
   1. SAMPLE  nvidia-smi fields that exist (GB10 reports memory N/A -> null; no nvidia-smi -> gpu.error) + local Ollama /api/ps.
   2. PLAN    GET /agents/<resource>/plan (7 days, full job payloads) -> written VERBATIM to the local cache.
              Coordinator unreachable -> run from the cache (reconcile when it returns: COORDINATOR_DEGRADED, queued reports).
   3. REPORT  POST /agents/<resource>/report (telemetry).  The coordinator flags AGENT_DOWN when this stops.
+             2.2: the report carries agent.caps, what this GPU has, refreshed every --caps-every seconds:
+               "ollama" and "ollama:<model>" for each model pulled into local Ollama (/api/tags; ':latest' dropped),
+               "<PREFIX>/<name>" for each subdirectory of every --cap-dir PREFIX=DIR (e.g. base=~/training/base),
+               and every --cap NAME as given. Queued jobs with --needs are placed only where all of theirs are present.
   4. ACT     - exclusive slot within --unload-lead: ask local Ollama to unload every loaded model (keep_alive 0). OLLAMA_UNLOADED.
              - booking ACTIVE with a job: start it HERE (localhost:11434 therefore means THIS GPU; zero bot edits).
                Log to <state>/jobs/<id>.log, copy to --log-dir on exit. Heartbeat for it. JOB_STARTED / JOB_EXITED / JOB_FAILED.
@@ -29,7 +34,7 @@ import argparse, datetime as dt, json, logging, os, shutil, signal, socket, subp
 from pathlib import Path
 from typing import Any, Optional
 
-VERSION = "gpub-agent 2.1.2"
+VERSION = "gpub-agent 2.2"
 LOCK_MAX_HOLD_H = 6.0          # stale-lock age for the optional external lockfile (same rule as the coordinator)
 SKEW_LIMIT_S = 5.0
 log = logging.getLogger("gpub-agent")
@@ -144,6 +149,37 @@ def ollama_ps(base: str, timeout: float) -> dict:
         return {"reachable": False, "loaded": [], "error": f"{e.__class__.__name__}"[:60]}
 
 
+def ollama_tags(base: str, timeout: float) -> Optional[list[str]]:
+    """Models pulled into local Ollama, or None when it does not answer."""
+    try:
+        with urllib.request.urlopen(base.rstrip("/") + "/api/tags", timeout=timeout) as r:
+            d = json.loads(r.read() or b"{}")
+        return [m.get("name") or m.get("model") for m in d.get("models", []) if (m.get("name") or m.get("model"))]
+    except Exception:
+        return None
+
+
+def collect_caps(ollama_base: str, timeout: float, fixed: list[str], cap_dirs: list[str]) -> list[str]:
+    """What this GPU has, for the coordinator to match against queued jobs' --needs. Never raises."""
+    caps = set(x.strip() for x in fixed if x.strip())
+    tags = ollama_tags(ollama_base, timeout)
+    if tags is not None:
+        caps.add("ollama")
+        for t in tags:
+            caps.add("ollama:" + (t[:-7] if t.endswith(":latest") else t))
+    for spec in cap_dirs:
+        prefix, _, d = spec.partition("=")
+        if not d:
+            continue
+        try:
+            for e in Path(d).expanduser().iterdir():
+                if e.is_dir() and not e.name.startswith("."):
+                    caps.add(f"{prefix.strip()}/{e.name}")
+        except OSError:
+            pass
+    return sorted(caps)[:2000]
+
+
 def ollama_unload(base: str, name: str, timeout: float) -> bool:
     try:
         req = urllib.request.Request(base.rstrip("/") + "/api/generate", data=json.dumps({"model": name, "keep_alive": 0}).encode(),
@@ -217,6 +253,14 @@ class Agent:
         self.skew_s = 0.0
         self.skew_bad = False
         self.st = self._load_state()
+        self.caps: list[str] = []
+        self.caps_at = 0.0
+
+    def current_caps(self) -> list[str]:
+        if not self.caps_at or time.time() - self.caps_at >= self.a.caps_every:
+            self.caps = collect_caps(self.a.ollama, self.a.timeout, self.a.cap, self.a.cap_dir)
+            self.caps_at = time.time()
+        return self.caps
 
     # ---- persistence
     def _load_state(self) -> dict:
@@ -527,7 +571,8 @@ class Agent:
                         "gpu": gpu, "ollama": oll,
                         "agent": {"version": VERSION, "pid": os.getpid(), "uptime_s": round((utcnow() - self.started).total_seconds()),
                                   "skew_s": round(self.skew_s, 3), "jobs_running": len(running), "pending": len(self.st["pending"]),
-                                  "host": socket.gethostname(), "nvidia_smi": self.smi}}, queue_if_offline=False)
+                                  "host": socket.gethostname(), "nvidia_smi": self.smi,
+                                  "caps": self.current_caps()}}, queue_if_offline=False)
                 self.act(plan, online, gpu, oll)
                 self.save()
             except Exception:
@@ -551,6 +596,10 @@ def main() -> int:
     ap.add_argument("--extend-lead", type=float, default=60.0, help="seconds before slot end to request an extension for a running job")
     ap.add_argument("--extend-min", type=int, default=15)
     ap.add_argument("--once", action="store_true"); ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--cap", action="append", default=[], metavar="NAME", help="a capability this GPU has (repeatable), e.g. vllm")
+    ap.add_argument("--cap-dir", action="append", default=[], metavar="PREFIX=DIR",
+                    help="report PREFIX/<name> for each subdirectory of DIR (repeatable), e.g. base=~/training/base")
+    ap.add_argument("--caps-every", type=float, default=300.0, help="seconds between capability refreshes")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     ag = Agent(a)

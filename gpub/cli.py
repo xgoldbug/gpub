@@ -21,11 +21,14 @@ Stdlib-only HTTP (no third-party packages required), job-carrying bookings (--jo
   gpub report [--days 7]                        the coordinator's text report
   gpub time                                     clock-skew check against the coordinator
   gpub submit --name N [--gpu any|X|group] --need 35G --for 2h [--after-ok Q] [--after-end Q] [--priority background]
-            [--shared] [--all-members] --job '...' | -- cmd     v2 work queue: runs when safe, strictly in turn
+            [--shared] [--all-members] [--needs ollama:qwen3:8b,base/qwen3-14b] --job '...' | -- cmd
+            v2 work queue: runs when safe, strictly in turn; 2.2 --needs: only on a GPU that has every entry
   gpub queue [--all]                            the work queue in run order, with why each request is waiting
   gpub dequeue <q>                              cancel a queued request (a placed one is a booking: release/cancel it)
-  gpub free [--gpu any|X|group] [--for 2h] [--within 2d] [-n 3] [--shared 20G]
+  gpub free [--gpu any|X|group] [--for 2h] [--within 2d] [-n 3] [--shared 20G] [--needs ...]
             when is the next free block? lists open windows per GPU and the `gpub book --at ...` line to take one (books nothing)
+            searches up to 21 days ahead (as far as recurring bookings are written)
+  gpub caps [--gpu X]                           what each GPU has (Ollama models, listed folders, fixed entries) for --needs
 
 Config: ~/.config/gpub/config.json  {"url": "http://127.0.0.1:8766", "machine": "rtxbox", "token": "<token>"}  (GPUB_CONFIG overrides)
 No third-party package is required. python-dateutil (Ubuntu ships it) enables fuzzy --at phrases; without it use ISO / HH:MM / +30m.
@@ -171,6 +174,11 @@ def cmd_status(a):
         if r["external_lock"]:
             l = r["external_lock"]
             print(f"   external lockfile HELD by {l.get('holder')} on {l.get('host')} since {l.get('started')}")
+        if "caps" in r and not res.get("members"):
+            oll = [c for c in r["caps"] if c.startswith("ollama:")]
+            other = [c for c in r["caps"] if c != "ollama" and not c.startswith("ollama:")]
+            have = (["ollama " + str(len(oll)) + " models"] if "ollama" in r["caps"] else []) + other
+            print(f"   has    {', '.join(have)[:150] or 'nothing listed'}" + (f"  ({r['caps_note']})" if r.get("caps_note") else ""))
         for n in r["next"]:
             print(f"   next   #{n['id']} {n['mode']:9} {n['priority']:11} {n['owner_machine']:10} {fmt_local(n['start'])} -> {fmt_local(n['end'])[-5:]}  {n['purpose']}")
     print(f"coordinator time {fmt_local(s['utc'])} ({LOCAL_TZ})")
@@ -371,9 +379,12 @@ def cmd_submit(a):
     p = {"name": a.name, "target": a.gpu, "mode": "shared" if a.shared else "exclusive",
          "need_gb": parse_gb(a.need) if a.need else 0, "duration_min": parse_duration(a.for_), "priority": a.priority,
          "after_ok": a.after_ok or [], "after_end": a.after_end or [], "job": job, "purpose": a.purpose or "", "grace_min": a.grace}
+    if a.needs:
+        p["needs"] = _needs(a.needs)
     q = api("POST", "/queue", json=p)
     deps = (f" after-ok {q['after_ok']}" if q.get("after_ok") else "") + (f" after-end {q['after_end']}" if q.get("after_end") else "")
-    print(f"queued q{q['id']} {q['name']} -> {q['target']} ({q['priority']}, need {q['need_gb']:g} GB, ~{q['duration_min']} min){deps}")
+    needs = f" needs {','.join(q['needs'])}" if q.get("needs") else ""
+    print(f"queued q{q['id']} {q['name']} -> {q['target']} ({q['priority']}, need {q['need_gb']:g} GB, ~{q['duration_min']} min){deps}{needs}")
 
 
 def cmd_queue(a):
@@ -382,10 +393,35 @@ def cmd_queue(a):
         print("queue empty"); return
     for q in rows:
         where = f"{q['placed_on']} #{q['booking_id']}" if q.get("booking_id") else f"-> {q['target']}"
+        if q.get("needs") and not q.get("booking_id"):
+            where += "*"            # * = has --needs (shown with `gpub queue --needs`)
         line = f"{q['line']:>3}." if q.get("line") else "    "
         rc = "" if q.get("exit_code") is None else f" rc={q['exit_code']}"
         print(f"{line} q{q['id']:<5} {q['state']:9}{rc:6} {q['name'][:34]:34} {where:22} {q['priority']:11} "
               f"{q['need_gb']:>5g} GB  {q.get('wait_reason') or ''}")
+        if a.needs and q.get("needs"):
+            print(f"{'':10} needs {', '.join(q['needs'])}")
+
+
+def _needs(vals) -> list[str]:
+    return [x.strip() for v in (vals or []) for x in v.split(",") if x.strip()]
+
+
+def cmd_caps(a):
+    """What each GPU has, to write --needs against."""
+    s = api("GET", "/status", auth=False)
+    for r in s["resources"]:
+        res = r["resource"]
+        if res.get("members") or (a.gpu and res["resource_id"] != a.gpu):
+            continue
+        if "caps" not in r:
+            sys.exit("gpub caps: the coordinator is older than 2.2")
+        print(f"{res['resource_id']}" + (f"  ({r['caps_note']})" if r.get("caps_note") else ""))
+        caps = r["caps"]
+        for c in caps:
+            print(f"   {c}")
+        if not caps:
+            print("   nothing listed")
 
 
 def cmd_dequeue(a):
@@ -397,10 +433,13 @@ def cmd_free(a):
     dur = parse_duration(a.for_)
     within = parse_duration(a.within) if a.within else 7 * 1440
     r = api("GET", "/free", auth=False, params={"resource": a.gpu, "duration_min": dur, "horizon_h": max(1, -(-within // 60)),
-                                                "limit": a.n, "mode": "shared" if a.shared else "exclusive"})
+                                                "limit": a.n, "mode": "shared" if a.shared else "exclusive",
+                                                "needs": ",".join(_needs(a.needs))})
     shown = f"{r['horizon_h'] // 24}d" if r["horizon_h"] % 24 == 0 else f"{r['horizon_h']}h"
     now = dt.datetime.fromisoformat(r["now"])
     print(f"free {a.for_} blocks on {a.gpu} within {shown} (times local; nothing booked):")
+    for rid, why in (r.get("lacking") or {}).items():
+        print(f"  {rid:16} left out: {why}")
     for x in r["resources"]:
         if x.get("skipped"):
             print(f"  {x['resource_id']:16} skipped: {x['skipped']}"); continue
@@ -483,17 +522,22 @@ def main():
     s.add_argument("--job"); s.add_argument("--cwd"); s.add_argument("--env", action="append", metavar="K=V")
     s.add_argument("--on-slot-end", default="term", choices=["term", "continue"])
     s.add_argument("--no-extend", action="store_true"); s.add_argument("--no-release-on-exit", action="store_true")
+    s.add_argument("--needs", action="append", metavar="CAP[,CAP]",
+                   help="capabilities the GPU must have (repeatable or comma-separated), e.g. ollama:qwen3:8b; see `gpub caps`")
     s.add_argument("argv", nargs=argparse.REMAINDER); s.set_defaults(f=cmd_submit)
     s = sub.add_parser("queue", help="the work queue in run order"); s.add_argument("--all", action="store_true")
+    s.add_argument("--needs", action="store_true", help="also print each request's --needs")
     s.add_argument("-n", type=int, default=100); s.set_defaults(f=cmd_queue)
     s = sub.add_parser("free", help="when is the next free block? (books nothing)")
     s.add_argument("--gpu", default="any", help="a GPU, a group, or 'any' (default)")
     s.add_argument("--for", dest="for_", default="1h", help="block length: 90m, 2h, 1d (default 1h)")
-    s.add_argument("--within", help="search this far ahead (default 7d)")
+    s.add_argument("--within", help="search this far ahead (default 7d, at most 21d)")
+    s.add_argument("--needs", action="append", metavar="CAP[,CAP]", help="leave out GPUs that lack one of these")
     s.add_argument("--shared", metavar="GB", help="shared mode with this budget, e.g. 20G: fit beside shared bookings "
                                                   "(only exclusive ones block; the budget is checked when you book)")
     s.add_argument("-n", type=int, default=3, help="windows per GPU (default 3)")
     s.set_defaults(f=cmd_free)
+    s = sub.add_parser("caps", help="what each GPU has, for --needs"); s.add_argument("--gpu"); s.set_defaults(f=cmd_caps)
     s = sub.add_parser("dequeue", help="cancel a queued request"); s.add_argument("id", type=int); s.set_defaults(f=cmd_dequeue)
     a = ap.parse_args()
     if a.cmd in ("run", "book", "submit") and a.argv[:1] == ["--"]:
