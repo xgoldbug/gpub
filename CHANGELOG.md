@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.3 — 2026-12-19
+
+Follow-ups: a job that did not finish can no longer pass for one that did.
+
+- Every job end that is not a clean finish opens a **follow-up** (`cut_off`, `more_work`, `done_check`, `failed`, `lost`)
+  that stays in `gpub followups`, at the top of `gpub status` and at the top of `/report` until a later attempt finishes
+  the work or a person resolves it (`gpub followups --resolve ID --note ...`, recorded with who and why).
+- `--rebook N` on `book` / `submit`: unfinished work re-queues itself (same command, GPU or group, length, priority), at
+  most N times; `--rebook-on KINDS` (default `cut_off,more_work,done_check`). Queue requests waiting on the cut-off one
+  wait for its rebook instead of being skipped.
+- `--done-check CMD`: a quick command the agent runs after a clean exit; non-zero means the work is not complete.
+- Exit code 75 means "stopped at a checkpoint, run me again". A job that catches the slot-end SIGTERM and exits 0 counts
+  as cut off unless its done-check passes.
+- A job whose booking ended long ago with no exit report opens a `lost` follow-up (once).
+- New: `sql/migration_06_followups.sql` (additive, append-only, audited), `GET /followups`, `POST /followups/{id}/resolve`,
+  signals `FOLLOWUP_OPEN` (red) / `FOLLOWUP_REBOOKED` (yellow) / `FOLLOWUP_RESOLVED` (green), `tests/test_followups.py`.
+- Upgrade: apply migration 06 (`psql -d gpub -f sql/migration_06_followups.sql`; additive, safe to re-run), restart the
+  coordinator, then the agents. A 2.1 or 2.2 agent still works with a 2.3 coordinator; it just never reports done-checks or slot-end terms, so
+  a job it stops at slot end is classified by its exit code (143 / -15 = cut off).
+- Versions: `gpub-coordinator 2.3`, `gpub-agent 2.3`. New gate: followups (34 checks).
+
 ## 2.2 — 2026-12-17
 
 Each GPU says what it has; a queued job says what it needs. `--gpu any` now means "any GPU that can run this".

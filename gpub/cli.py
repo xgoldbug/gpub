@@ -25,6 +25,10 @@ Stdlib-only HTTP (no third-party packages required), job-carrying bookings (--jo
             v2 work queue: runs when safe, strictly in turn; 2.2 --needs: only on a GPU that has every entry
   gpub queue [--all]                            the work queue in run order, with why each request is waiting
   gpub dequeue <q>                              cancel a queued request (a placed one is a booking: release/cancel it)
+  gpub followups [--all] [--mine] | --resolve ID --note "..."
+            2.3: every job that did not finish (cut off at slot end, failed, lost, exit 75, or a failing --done-check)
+            stays listed here, and at the top of `gpub status`, until a later attempt finishes it or a person resolves it.
+            book/submit: --rebook N [--rebook-on KINDS] [--done-check CMD] re-queues unfinished work automatically.
   gpub free [--gpu any|X|group] [--for 2h] [--within 2d] [-n 3] [--shared 20G] [--needs ...]
             when is the next free block? lists open windows per GPU and the `gpub book --at ...` line to take one (books nothing)
             searches up to 21 days ahead (as far as recurring bookings are written)
@@ -41,6 +45,7 @@ from pathlib import Path
 
 CFG = Path(os.environ.get("GPUB_CONFIG", Path.home() / ".config" / "gpub" / "config.json"))
 HEARTBEAT_S = 30
+FOLLOWUP_KINDS = ("cut_off", "more_work", "done_check", "failed", "lost")
 LOCAL_TZ = dt.datetime.now().astimezone().tzinfo
 
 
@@ -161,8 +166,20 @@ def parse_gb(s: str) -> float:
 
 
 # ------------------------------------------------------------------ commands
+def _followup_line(f: dict) -> str:
+    nxt = f" -> q{f['rebook_queue_id']} (re-queued)" if f.get("rebook_queue_id") else ""
+    return (f"f{f['id']:<5} {f['state']:8} #{f['booking_id']:<6} {f['resource_id']:16} {f['kind']:10} att {f['attempt']}  "
+            f"{fmt_local(f['created_at'])}  {f['detail']}{nxt}" + (f"\n        log {f['log_path']}" if f.get("log_path") else ""))
+
+
 def cmd_status(a):
     s = api("GET", "/status", auth=False)
+    fol = s.get("followups") or []
+    if fol:
+        need = [f for f in fol if f["state"] == "open"]
+        print(f"FOLLOW-UPS: {len(need)} need a person, {len(fol) - len(need)} re-queued  (gpub followups)")
+        for f in need:
+            print("  " + _followup_line(f))
     for r in s["resources"]:
         res = r["resource"]
         print(f"{res['resource_id']:12} {res['model'] or '':28} budget {res['capacity_gb']:.0f} GB"
@@ -214,8 +231,8 @@ def _job_payload(a) -> dict | None:
     if a.job and argv:
         sys.exit("gpub: give --job '<shell string>' OR a command after --, not both")
     if not a.job and not argv:
-        if a.cwd or a.env or a.no_extend or a.on_slot_end != "term":
-            sys.exit("gpub: --cwd/--env/--no-extend/--on-slot-end need a job (--job or -- cmd)")
+        if a.cwd or a.env or a.no_extend or a.on_slot_end != "term" or getattr(a, "rebook", 0) or getattr(a, "done_check", None):
+            sys.exit("gpub: --cwd/--env/--no-extend/--on-slot-end/--rebook/--done-check need a job (--job or -- cmd)")
         return None
     env = {}
     for kv in a.env or []:
@@ -225,6 +242,16 @@ def _job_payload(a) -> dict | None:
                "release_on_exit": not a.no_release_on_exit}
     if a.cwd: j["cwd"] = a.cwd
     if env: j["env"] = env
+    if getattr(a, "rebook", 0):
+        j["rebook"] = a.rebook
+        if a.rebook_on:
+            kinds = [k.strip() for k in a.rebook_on.split(",") if k.strip()]
+            bad = [k for k in kinds if k not in FOLLOWUP_KINDS]
+            if bad: sys.exit(f"gpub: --rebook-on kinds are {','.join(FOLLOWUP_KINDS)}; got {bad}")
+            j["rebook_on"] = kinds
+    elif getattr(a, "rebook_on", None):
+        sys.exit("gpub: --rebook-on needs --rebook N")
+    if getattr(a, "done_check", None): j["done_check"] = a.done_check
     return j
 
 
@@ -424,6 +451,20 @@ def cmd_caps(a):
             print("   nothing listed")
 
 
+def cmd_followups(a):
+    if a.resolve is not None:
+        if not a.note: sys.exit("gpub followups --resolve ID needs --note 'what was done'")
+        f = api("POST", f"/followups/{a.resolve}/resolve", json={"note": a.note})
+        print(f"f{f['id']} resolved: {f['resolved_note']}"); return
+    params = {"state": "all" if a.all else "open,rebooked", "limit": a.n}
+    if a.mine: params["machine"] = cfg()["machine"]
+    rows = api("GET", "/followups", auth=False, params=params)
+    if not rows:
+        print("no follow-ups" + ("" if a.all else " open")); return
+    for f in rows:
+        print(_followup_line(f))
+
+
 def cmd_dequeue(a):
     print(api("POST", f"/queue/{a.id}/cancel"))
 
@@ -481,6 +522,15 @@ def main():
     sub.add_parser("status").set_defaults(f=cmd_status)
     s = sub.add_parser("ls"); s.add_argument("--gpu"); s.add_argument("--week", action="store_true"); s.add_argument("--all", action="store_true"); s.set_defaults(f=cmd_ls)
 
+    def followup_args(s):
+        s.add_argument("--rebook", type=int, default=0, metavar="N",
+                       help="if the job does not finish (cut off at slot end, exit 75, or its --done-check fails), "
+                            "re-queue it automatically, at most N times. Every unfinished end is a follow-up either way")
+        s.add_argument("--rebook-on", metavar="KINDS", help="comma list of cut_off,more_work,done_check,failed,lost "
+                       "(default cut_off,more_work,done_check; 'failed' risks re-running a crash)")
+        s.add_argument("--done-check", metavar="CMD", help="quick shell command run after a clean exit; non-zero = the work "
+                       "is NOT complete (e.g. test $(ls out/*.json | wc -l) -ge 211)")
+
     def booking_args(s, asap_ok=True):
         s.add_argument("--gpu", required=True); s.add_argument("--for", dest="for_", required=True, help="90m, 2h, 1d")
         s.add_argument("--shared", metavar="GB", help="shared mode with this VRAM budget, e.g. 20G")
@@ -498,6 +548,7 @@ def main():
                    help="term (default): SIGTERM the job's own process group if the slot ends and cannot be extended; continue: never signal it")
     s.add_argument("--no-extend", action="store_true", help="do not ask for +15 min extensions while the job runs")
     s.add_argument("--no-release-on-exit", action="store_true", help="keep the slot after the job exits")
+    followup_args(s)
     s.add_argument("argv", nargs=argparse.REMAINDER, help="alternative to --job: the command after --")
     s.set_defaults(f=cmd_book)
     s = sub.add_parser("jobs"); s.add_argument("--gpu"); s.add_argument("-n", type=int, default=20); s.set_defaults(f=cmd_jobs)
@@ -524,6 +575,7 @@ def main():
     s.add_argument("--no-extend", action="store_true"); s.add_argument("--no-release-on-exit", action="store_true")
     s.add_argument("--needs", action="append", metavar="CAP[,CAP]",
                    help="capabilities the GPU must have (repeatable or comma-separated), e.g. ollama:qwen3:8b; see `gpub caps`")
+    followup_args(s)
     s.add_argument("argv", nargs=argparse.REMAINDER); s.set_defaults(f=cmd_submit)
     s = sub.add_parser("queue", help="the work queue in run order"); s.add_argument("--all", action="store_true")
     s.add_argument("--needs", action="store_true", help="also print each request's --needs")
@@ -538,6 +590,11 @@ def main():
     s.add_argument("-n", type=int, default=3, help="windows per GPU (default 3)")
     s.set_defaults(f=cmd_free)
     s = sub.add_parser("caps", help="what each GPU has, for --needs"); s.add_argument("--gpu"); s.set_defaults(f=cmd_caps)
+    s = sub.add_parser("followups", help="work that did not finish: cut off, failed, lost, or not done per its done-check")
+    s.add_argument("--all", action="store_true", help="include resolved ones"); s.add_argument("--mine", action="store_true")
+    s.add_argument("-n", type=int, default=100)
+    s.add_argument("--resolve", type=int, metavar="ID", help="mark follow-up ID handled (needs --note)"); s.add_argument("--note")
+    s.set_defaults(f=cmd_followups)
     s = sub.add_parser("dequeue", help="cancel a queued request"); s.add_argument("id", type=int); s.set_defaults(f=cmd_dequeue)
     a = ap.parse_args()
     if a.cmd in ("run", "book", "submit") and a.argv[:1] == ["--"]:

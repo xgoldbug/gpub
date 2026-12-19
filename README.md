@@ -193,6 +193,46 @@ Where the list comes from:
 GPUB does not copy data between boxes: a job that runs on whichever GPU is free must fetch its own inputs and send its
 outputs home (a small rsync wrapper does it).
 
+## Follow-ups: work that did not finish (v2.3)
+
+A job cut off at the end of its slot used to look the same as a job that finished: the slot ended, the GPU went idle,
+and nobody noticed until the results were missing. From 2.3, every job end that is not a clean finish opens a
+**follow-up** that stays visible until the work is done or a person says it is handled:
+
+| kind | when |
+|---|---|
+| `cut_off` | the agent stopped it at slot end (SIGTERM), or it exited 143 / -15 / 124 (timeout). A job that catches the SIGTERM and exits 0 still counts as cut off unless its done-check passes |
+| `more_work` | it exited **75** (EX_TEMPFAIL): "I stopped cleanly at a checkpoint, give me another slot" |
+| `done_check` | it exited 0, but its `--done-check` command says the work is not complete |
+| `failed` | any other non-zero exit |
+| `lost` | the booking ended long ago and no exit was ever reported (agent down) |
+
+```
+$ gpub status
+FOLLOW-UPS: 1 need a person, 1 re-queued  (gpub followups)
+  f7     open     #412    spark-duo        cut_off    att 0  Sun 12-06 22:05  stopped before it finished (SIGTERM at slot end)
+...
+$ gpub followups --resolve 7 --note "re-queued by hand as #418"
+```
+
+Unfinished work can also re-queue itself. Book a resumable job with `--rebook N` and, when it ends `cut_off`, `more_work`
+or `done_check`, the coordinator queues the same command on the same GPU or group, for the same length and priority,
+at most N times. Each attempt is an ordinary booking placed by the work queue as soon as the GPU is free, and a later
+clean finish resolves every follow-up of that piece of work. Plain failures are not rebooked by default (re-running a
+crash only burns the slot again); add them with `--rebook-on cut_off,failed`. Queue requests that waited on the cut-off
+one (`--after-ok` / `--after-end`) wait for its rebook instead of being skipped.
+
+```
+gpub book --gpu spark-duo --asap --for 6h --rebook 3 \
+  --done-check 'test $(ls out/*/done.json | wc -l) -ge 200' \
+  --job 'bash process.sh inputs.txt'             # resumable: it skips what is already done
+```
+
+`--done-check` is a quick shell command the agent runs after a clean exit, in the job's directory and environment
+(120 s at most; its output goes into the job log). It catches the job that exits 0 having done the wrong thing, such as a
+run that read the default input instead of the one it was meant to. Signals: `FOLLOWUP_OPEN` (red, needs a person),
+`FOLLOWUP_REBOOKED` (yellow), `FOLLOWUP_RESOLVED` (green); `/report` opens with the open follow-ups.
+
 ## Quick start
 
 Requirements: Python 3.11+, PostgreSQL with the `btree_gist` extension available (it ships in the standard contrib
@@ -245,10 +285,10 @@ the bootstrap script. `examples/gpub-agent.launchd.plist` is an (untested) macOS
 ## API (summary)
 
 Unauthenticated, read-only: `GET /time`, `/resources`, `/status`, `/bookings`, `/bookings/{id}`, `/jobs`, `/signals`, `/queue`, `/queue/{id}`,
-`/free`, `/report`, `/`. Public views redact `job.env` values (keys stay visible; `job.cmd` is visible — put secrets in `--env`).
+`/free`, `/followups`, `/report`, `/`. Public views redact `job.env` values (keys stay visible; `job.cmd` is visible — put secrets in `--env`).
 
 Bearer token + matching source IP: `POST /bookings`, `/bookings/earliest`, `/bookings/{id}/heartbeat|release|cancel|extend|job`,
-`/signals`, `/signals/{id}/ack`, `POST /queue`, `/queue/{id}/cancel`, `GET /agents/{resource}/plan`, `POST /agents/{resource}/report`. Only the resource's host
+`/signals`, `/signals/{id}/ack`, `POST /queue`, `/queue/{id}/cancel`, `/followups/{id}/resolve`, `GET /agents/{resource}/plan`, `POST /agents/{resource}/report`. Only the resource's host
 machine may use `/agents/{resource}/*` and report jobs; heartbeat/release/extend accept the owner or the host; cancel is
 owner-only.
 
@@ -268,8 +308,8 @@ owner-only.
 
 ## Tests
 
-`python tests/run_all.py` runs seven gates (core, host agent with a fake nvidia-smi and a fake Ollama, group resources, mesh tooling + dashboard route,
-work queue + start gates, free-time finder, capabilities), about 10 minutes. **They DROP and recreate a database named `gpub_test`** and start a coordinator on `127.0.0.1:8767`
+`python tests/run_all.py` runs eight gates (core, host agent with a fake nvidia-smi and a fake Ollama, group resources, mesh tooling + dashboard route,
+work queue + start gates, free-time finder, capabilities, follow-ups + rebook), about 10 minutes. **They DROP and recreate a database named `gpub_test`** and start a coordinator on `127.0.0.1:8767`
 (fake Ollama on `127.0.0.1:18434`); run them where that is safe. Each gate exits non-zero on any failure.
 
 Note on T7a (RRULE across DST): it checks the next three weekly 02:00 America/Chicago occurrences against their UTC

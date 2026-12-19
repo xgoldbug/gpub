@@ -34,7 +34,8 @@ import argparse, datetime as dt, json, logging, os, shutil, signal, socket, subp
 from pathlib import Path
 from typing import Any, Optional
 
-VERSION = "gpub-agent 2.2"
+VERSION = "gpub-agent 2.3"
+DONE_CHECK_TIMEOUT_S = 120      # 2.3: job.done_check must be quick (count files, look for a marker)
 LOCK_MAX_HOLD_H = 6.0          # stale-lock age for the optional external lockfile (same rule as the coordinator)
 SKEW_LIMIT_S = 5.0
 log = logging.getLogger("gpub-agent")
@@ -425,8 +426,37 @@ class Agent:
         self.signal("JOB_SLOT_END_TERM", "yellow", f"#{bid} job pid {j['pid']} sent SIGTERM (its own process group) at slot end: {why}. "
                     f"Nothing else is touched.", booking_id=bid)
 
+    def run_done_check(self, bid: int, j: dict) -> Optional[int]:
+        """2.3: after a job exits 0, its optional job.done_check (a QUICK shell command: count output files, look for a
+        marker) says whether the work is really finished. 0 = done; anything else = more is left. Runs once, with the job's
+        cwd and env, output appended to the job log, DONE_CHECK_TIMEOUT_S at most. None = no check configured."""
+        job = ((j.get("snapshot") or {}).get("job") or {})
+        chk = job.get("done_check")
+        if not chk or self.a.dry:
+            return None
+        env = dict(os.environ)
+        env["PATH"] = f"{Path.home()}/.local/bin:" + env.get("PATH", "")
+        for k, v in (job.get("env") or {}).items():
+            env[str(k)] = str(v)
+        env |= {"GPUB_BOOKING_ID": str(bid), "GPUB_RESOURCE": self.rid}
+        cwd = j.get("cwd") or str(Path.home())
+        try:
+            with open(j["log"], "a") as fh:
+                fh.write(f"# gpub done-check: {chk}\n"); fh.flush()
+                rc = subprocess.run(["bash", "-c", chk], cwd=cwd if Path(cwd).is_dir() else str(Path.home()), env=env,
+                                    stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    timeout=DONE_CHECK_TIMEOUT_S).returncode
+                fh.write(f"# gpub done-check rc={rc}\n")
+            return rc
+        except subprocess.TimeoutExpired:
+            log.warning("done-check for #%s timed out after %ss", bid, DONE_CHECK_TIMEOUT_S); return 124
+        except OSError as e:
+            log.warning("done-check for #%s could not run: %s", bid, e); return 127
+
     def finish_job(self, bid: int, j: dict, rc: Optional[int], b: Optional[dict], online: bool) -> None:
         logp = Path(j["log"]); copy_path = None
+        slot_end_term = bool(j.get("term_sent_at") and not j.get("policy_continue"))
+        done_check_rc = self.run_done_check(bid, j) if rc == 0 else None
         try:
             if self.a.log_dir:
                 d = Path(self.a.log_dir).expanduser() / self.rid; d.mkdir(parents=True, exist_ok=True)
@@ -440,7 +470,8 @@ class Agent:
         self.send("POST", f"/bookings/{bid}/job", {"event": "exited", "pid": j["pid"], "exit_code": rc,
                                                    "log_path": str(copy_path or logp), "from_cache": j.get("from_cache", False),
                                                    "cmd": j.get("cmd"), "cwd": j.get("cwd"), "started_at": j.get("started_at"),
-                                                   "ended_at": iso(utcnow()), "note": note})
+                                                   "ended_at": iso(utcnow()), "note": note,
+                                                   "slot_end_term": slot_end_term, "done_check_rc": done_check_rc})
         if j.get("lock_path"):
             lock_release(j["lock_path"], f"gpub:{bid}")
         release_on_exit = ((j.get("snapshot") or {}).get("job") or {}).get("release_on_exit", True)

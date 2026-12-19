@@ -19,6 +19,10 @@ Group ("pair") resources: resources.members marks a group; booking it inserts on
 the same transaction (the job rides on the DRIVER member = the member hosted by the group's host_machine, so host agents
 are unchanged); release/expiry/slot-end/cancel/extend act on the whole group; a taken member slot refuses the group outright.
 
+Follow-ups (2.3, migration_06): every job end that is not a clean finish (cut off at slot end, exit 75, a failing
+job.done_check, any other non-zero exit, or no exit ever reported) opens one follow-up that stays listed until a later
+attempt finishes the work or a person resolves it. job.rebook = N re-queues unfinished work automatically, at most N times.
+
 Work queue (v2, migration_03): POST /queue takes work that should run as soon as it is safe rather than at a set time.
 Each tick, queued requests are taken strictly in order (priority, then first queued); a request never jumps ahead of an
 earlier one that wants the same GPU. It is placed (= an ordinary booking starting now) only when:
@@ -43,7 +47,7 @@ Identity: Bearer token -> machine row, AND request source IP must equal that mac
 Nothing is ever deleted; DELETE is trigger-blocked in the schema.
 """
 
-import argparse, asyncio, datetime as dt, hashlib, json, logging, os, secrets, socket, sys, time
+import argparse, asyncio, datetime as dt, hashlib, json, logging, os, re, secrets, socket, sys, time
 from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -60,11 +64,12 @@ HERE = Path(__file__).resolve().parent
 SQL_DIR = HERE.parent / "sql"
 SCHEMA = SQL_DIR / "schema.sql"
 MIGRATIONS = [SQL_DIR / "migration_01_agents.sql", SQL_DIR / "migration_02_pairs.sql",
-              SQL_DIR / "migration_03_queue.sql", SQL_DIR / "migration_05_caps.sql"]   # applied after SCHEMA, in order
+              SQL_DIR / "migration_03_queue.sql", SQL_DIR / "migration_05_caps.sql",
+              SQL_DIR / "migration_06_followups.sql"]   # applied after SCHEMA, in order
               # (migration_04_audit_chain.sql is applied by hand where wanted; nothing here depends on it)
 LOCK_MAX_HOLD_H = 6.0            # stale-lock age; must match the max-hold rule of any legacy tool sharing the lockfile
 PRIORITY_RANK = {"critical": 0, "sweep": 1, "interactive": 2, "background": 3}
-VERSION = "gpub-coordinator 2.2"
+VERSION = "gpub-coordinator 2.3"
 AGENT_STALE_S = float(os.environ.get("GPUB_AGENT_STALE_S", "300"))   # telemetry older than this -> AGENT_DOWN (yellow); env only for the gate fixture
 AGENT_SIGNAL_TYPES = {"SQUATTER_DETECTED", "OLLAMA_UNLOADED", "COORDINATOR_DEGRADED", "JOB_OVERRUN", "JOB_SLOT_END_TERM",
                       "CLOCK_SKEW", "AGENT_UP", "AGENT_NOTE", "LANE_BLOCKED"}
@@ -601,6 +606,126 @@ def free_windows(c, rid: str, duration_min: int, now: dt.datetime, horizon_h: in
     return out
 
 
+# ------------------------------------------------------------------ follow-ups (2.3, migration_06)
+CUT_OFF_RCS = {-15, 143, 124}          # SIGTERM seen directly / through a shell, and timeout(1)'s exit code
+MORE_WORK_RC = 75                      # EX_TEMPFAIL: the job stopped cleanly at a checkpoint and wants another slot
+DEFAULT_REBOOK_ON = ("cut_off", "more_work", "done_check")
+FOLLOWUP_KINDS = ("cut_off", "more_work", "done_check", "failed", "lost")
+
+
+def classify_exit(rc: Optional[int], slot_end_term: bool, done_check_rc: Optional[int]) -> Optional[str]:
+    """None = the work is finished. Otherwise the follow-up kind."""
+    if rc is None:
+        return "lost"
+    if rc == 0 and slot_end_term:      # it caught the slot-end SIGTERM and exited cleanly: finished only if its check says so
+        return None if done_check_rc == 0 else ("done_check" if done_check_rc is not None else "cut_off")
+    if rc == 0:
+        return None if done_check_rc in (None, 0) else "done_check"
+    if rc == MORE_WORK_RC:
+        return "more_work"
+    if slot_end_term or rc in CUT_OFF_RCS:
+        return "cut_off"
+    return "failed"
+
+
+def _work_booking(c, b: dict) -> dict:
+    """The booking that stands for the work: a group's own row for a driver member, else the booking itself."""
+    if b.get("pair_id"):
+        g = c.execute("SELECT * FROM bookings WHERE id=%s", (b["pair_id"],)).fetchone()
+        if g:
+            return g
+    return b
+
+
+def _rebook(c, w: dict, job: dict, root: int, attempt: int, max_n: int, kind: str) -> dict:
+    """Queue the same work again: same command, same GPU or group, same slot length, same priority. Dependents of the
+    queue request that placed the cut-off booking now wait for the rebook instead of being skipped."""
+    minutes = max(1, min(10080, int((w["slot"].upper - w["slot"].lower).total_seconds() // 60)))
+    shared = w["mode"] == "shared"
+    purpose = re.sub(r"^(\[rebook [^\]]*\] )+", "", w["purpose"] or "")
+    q = c.execute(
+        """INSERT INTO queue (owner_machine, name, target, mode, need_gb, duration_min, priority, job, purpose, grace_min)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+        (w["owner_machine"], f"rebook {attempt}/{max_n} of #{root}", w["resource_id"], "shared" if shared else "exclusive",
+         float(w["vram_budget_gb"] or 0) if shared else 0, minutes, w["priority"],
+         json.dumps(job | {"_rebook_root": root, "_rebook_attempt": attempt}),
+         f"[rebook {attempt}/{max_n} of #{root}: {kind}] {purpose}"[:300], w["grace_min"])).fetchone()
+    old = c.execute("SELECT id FROM queue WHERE booking_id=%s", (w["id"],)).fetchone()
+    if old:
+        c.execute("""UPDATE queue SET after_ok = array_replace(after_ok, %s::bigint, %s::bigint),
+                                      after_end = array_replace(after_end, %s::bigint, %s::bigint)
+                      WHERE state='queued' AND (%s::bigint = ANY(after_ok) OR %s::bigint = ANY(after_end))""",
+                  (old["id"], q["id"], old["id"], q["id"], old["id"], old["id"]))
+    return q
+
+
+def followup_on_exit(c, b: dict, job_id: Optional[int], rc: Optional[int], slot_end_term: bool,
+                     done_check_rc: Optional[int], log_path: Optional[str], note: str = "") -> Optional[dict]:
+    """Called inside the job-exit transaction. A finished job resolves its earlier attempts' follow-ups; an unfinished one
+    opens a follow-up (once per booking) and, if the job asked for it, is re-queued. Returns the follow-up row or None."""
+    w = _work_booking(c, b)
+    job = w.get("job") or b.get("job") or {}
+    root = int(job.get("_rebook_root") or w["id"])
+    attempt = int(job.get("_rebook_attempt") or 0)
+    kind = classify_exit(rc, slot_end_term, done_check_rc)
+    if kind is None:
+        done = c.execute("""UPDATE followups SET state='resolved', resolved_at=now(), resolved_by='coordinator',
+                                   resolved_note=%s WHERE root_booking_id=%s AND state IN ('open','rebooked') RETURNING id""",
+                         (f"attempt {attempt} finished as booking #{w['id']}", root)).fetchall()
+        if done:
+            emit(c, type_="FOLLOWUP_RESOLVED", severity="green", resource_id=w["resource_id"], booking_id=w["id"],
+                 to=[w["owner_machine"], "*"],
+                 message=f"work of #{root} finished on attempt {attempt} (booking #{w['id']}); "
+                         f"follow-up(s) {', '.join('f' + str(x['id']) for x in done)} resolved")
+        return None
+
+    detail = {"cut_off": "stopped before it finished" + (" (SIGTERM at slot end)" if slot_end_term else f" (exit {rc})"),
+              "more_work": "stopped at a checkpoint and asked for another slot (exit 75)",
+              "done_check": f"exited 0 but its done-check says the work is not complete (check rc={done_check_rc})",
+              "failed": f"failed (exit {rc})",
+              "lost": "ended with no exit code reported (agent down or restarted)"}[kind]
+    if note:
+        detail += f"; {note}"
+    f = c.execute("""INSERT INTO followups (booking_id, job_id, root_booking_id, attempt, resource_id, owner_machine, kind,
+                                            exit_code, detail, log_path)
+                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (booking_id) DO NOTHING RETURNING *""",
+                  (w["id"], job_id, root, attempt, w["resource_id"], w["owner_machine"], kind, rc, detail[:500], log_path)).fetchone()
+    if not f:
+        return None                                    # already recorded for this booking (a repeated exit report)
+
+    max_n = int(job.get("rebook") or 0)
+    on = job.get("rebook_on") or DEFAULT_REBOOK_ON
+    if max_n > 0 and kind in on and attempt < max_n:
+        q = _rebook(c, w, {k: v for k, v in job.items() if not k.startswith("_rebook_")}, root, attempt + 1, max_n, kind)
+        f = c.execute("UPDATE followups SET state='rebooked', rebook_queue_id=%s WHERE id=%s RETURNING *", (q["id"], f["id"])).fetchone()
+        emit(c, type_="FOLLOWUP_REBOOKED", severity="yellow", resource_id=w["resource_id"], booking_id=w["id"],
+             to=[w["owner_machine"], "*"],
+             message=f"f{f['id']}: #{w['id']} on {w['resource_id']} {detail}. Re-queued as q{q['id']} "
+                     f"(attempt {attempt + 1} of {max_n}, {q['duration_min']} min); it starts as soon as the GPU is free."
+                     + (f" Log {log_path}" if log_path else ""))
+    else:
+        why = ("no automatic rebook was asked for (book with --rebook N)" if max_n == 0 else
+               f"rebook limit reached ({attempt} of {max_n})" if attempt >= max_n else
+               f"{kind} is not in this job's rebook_on {list(on)}")
+        emit(c, type_="FOLLOWUP_OPEN", severity="red", resource_id=w["resource_id"], booking_id=w["id"],
+             to=[w["owner_machine"], "*"], ack_required=True,
+             message=f"f{f['id']}: #{w['id']} on {w['resource_id']} {detail}. NEEDS A PERSON: {why}. "
+                     f"`gpub followups` to see it, `gpub followups resolve {f['id']} --note ...` once handled."
+                     + (f" Log {log_path}" if log_path else ""))
+    return f
+
+
+def followup_lost_sweep(c, now: dt.datetime) -> None:
+    """A job still 'running' whose booking ended long ago, and whose agent never reported an exit, is a 'lost' follow-up."""
+    rows = c.execute("""SELECT j.id AS job_id, j.log_path, b.* FROM jobs j JOIN bookings b ON b.id=j.booking_id
+                         WHERE j.state='running' AND b.state NOT IN ('booked','active') AND b.ended_at IS NOT NULL
+                           AND b.ended_at < %s
+                           AND NOT EXISTS (SELECT 1 FROM followups f WHERE f.booking_id = coalesce(b.pair_id, b.id))""",
+                     (now - dt.timedelta(seconds=2 * AGENT_STALE_S),)).fetchall()
+    for r in rows:
+        followup_on_exit(c, r, r["job_id"], None, False, None, r["log_path"])
+
+
 def tick(db: str) -> None:
     now = dt.datetime.now(dt.UTC)
     with connect(db) as c:
@@ -676,6 +801,13 @@ def tick(db: str) -> None:
         # 5. agents: stale telemetry -> AGENT_DOWN / AGENT_UP
         agent_watch(c)
         c.commit()
+        # 6. jobs whose exit was never reported -> 'lost' follow-ups
+        try:
+            followup_lost_sweep(c, now)
+            c.commit()
+        except Exception:
+            c.rollback()
+            log.exception("follow-up sweep failed")
 
 
 _agent_state: dict[str, str] = {}      # resource_id -> 'up' | 'down' (process-local; re-derived on restart)
@@ -909,8 +1041,9 @@ def build_app(db: str):
     def status():
         with conn() as c:
             qs = c.execute("SELECT * FROM queue WHERE state IN ('queued','placed') ORDER BY id").fetchall()
+            fs = c.execute("SELECT * FROM followups WHERE state IN ('open','rebooked') ORDER BY id").fetchall()
             return {"utc": dt.datetime.now(dt.UTC).isoformat(), "resources": _status(c),
-                    "queue": [redact(to_json(q)) for q in qs]}
+                    "queue": [redact(to_json(q)) for q in qs], "followups": [to_json(f) for f in fs]}
 
     @app.get("/bookings")
     def list_bookings(resource: Optional[str] = None, state: Optional[str] = None,
@@ -1096,6 +1229,8 @@ def build_app(db: str):
         started_at: Optional[dt.datetime] = None
         ended_at: Optional[dt.datetime] = None
         note: str = ""
+        slot_end_term: bool = False                  # 2.3: the agent SIGTERMed it at slot end
+        done_check_rc: Optional[int] = None          # 2.3: job.done_check's exit code after a clean exit (None = no check)
 
     @app.post("/bookings/{bid}/job")
     def job_event(bid: int, p: JobEvent, m: dict = Depends(auth)):
@@ -1140,8 +1275,11 @@ def build_app(db: str):
                      from_machine=m["machine"], resource_id=b["resource_id"], booking_id=bid, to=[b["owner_machine"], "*"],
                      message=f"#{bid} job on {b['resource_id']} {state} rc={rc} (pid {p.pid})"
                              + (f"; log {p.log_path}" if p.log_path else "") + (f"; {p.note[:80]}" if p.note else ""))
+                f = followup_on_exit(c, b, row["id"], rc, p.slot_end_term, p.done_check_rc, p.log_path,
+                                     "" if p.note == "terminated at slot end (SIGTERM)" else p.note)
                 c.commit()
-                return {"id": row["id"], "booking_id": bid, "state": state}
+                return {"id": row["id"], "booking_id": bid, "state": state,
+                        "followup": (to_json(f) if f else None)}
             raise HTTPException(422, "event must be started|exited")
 
     @app.get("/agents/{rid}/plan")
@@ -1332,6 +1470,35 @@ def build_app(db: str):
             c.commit()
             return {"id": qid, "state": "cancelled"}
 
+    # ---- follow-ups (2.3): work that did not finish stays visible until it is finished or a person resolves it
+    @app.get("/followups")
+    def followups_list(state: Optional[str] = "open,rebooked", machine: Optional[str] = None, limit: int = 100):
+        q = "SELECT * FROM followups WHERE true"; args: list[Any] = []
+        if state and state != "all": q += " AND state = ANY(%s)"; args.append(state.split(","))
+        if machine: q += " AND owner_machine=%s"; args.append(machine)
+        q += " ORDER BY (state='open') DESC, id DESC LIMIT %s"; args.append(max(1, min(limit, 500)))
+        with conn() as c:
+            return [to_json(x) for x in c.execute(q, args).fetchall()]
+
+    class ResolveIn(BaseModel):
+        note: str = Field(min_length=1, max_length=500)
+
+    @app.post("/followups/{fid}/resolve")
+    def followup_resolve(fid: int, p: ResolveIn, m: dict = Depends(auth)):
+        """Any registered machine may resolve (the person deciding may sit at any of them); who and why are recorded."""
+        with conn() as c:
+            c.execute("SELECT set_config('gpub.actor', %s, true)", (m["machine"],))
+            f = c.execute("""UPDATE followups SET state='resolved', resolved_at=now(), resolved_by=%s, resolved_note=%s
+                              WHERE id=%s AND state IN ('open','rebooked') RETURNING *""", (m["machine"], p.note, fid)).fetchone()
+            if not f:
+                cur = c.execute("SELECT state FROM followups WHERE id=%s", (fid,)).fetchone()
+                raise HTTPException(404 if not cur else 409, "no such follow-up" if not cur else f"f{fid} is already {cur['state']}")
+            emit(c, type_="FOLLOWUP_RESOLVED", severity="green", from_machine=m["machine"], resource_id=f["resource_id"],
+                 booking_id=f["booking_id"], to=[f["owner_machine"], "*"],
+                 message=f"f{fid} (#{f['booking_id']} {f['kind']}) resolved by {m['machine']}: {p.note[:120]}")
+            c.commit()
+            return to_json(f)
+
     @app.get("/jobs")
     def list_jobs(resource: Optional[str] = None, state: Optional[str] = None, limit: int = 50):
         q = "SELECT j.*, b.resource_id, b.owner_machine, b.purpose FROM jobs j JOIN bookings b ON b.id=j.booking_id WHERE true"
@@ -1367,6 +1534,15 @@ def build_app(db: str):
         now = dt.datetime.now(dt.UTC)
         since = now - dt.timedelta(days=days)
         lines = [f"# GPU Booker report — {now:%Y-%m-%d %H:%M}Z (last {days} d)", ""]
+        fol = c.execute("SELECT * FROM followups WHERE state IN ('open','rebooked') ORDER BY (state='open') DESC, id").fetchall()
+        if fol:
+            lines.append(f"## Follow-ups: {sum(f['state'] == 'open' for f in fol)} need a person, "
+                         f"{sum(f['state'] == 'rebooked' for f in fol)} re-queued")
+            for f in fol:
+                lines.append(f"- f{f['id']} {f['state'].upper():8} #{f['booking_id']} {f['resource_id']} {f['kind']} "
+                             f"(attempt {f['attempt']}, {f['created_at']:%m-%d %H:%M}Z): {f['detail']}"
+                             + (f" -> q{f['rebook_queue_id']}" if f["rebook_queue_id"] else ""))
+            lines.append("")
         for s in _status(c):
             r = s["resource"]
             lines.append(f"## {r['resource_id']}  ({r['model']}, {r['capacity_gb']:.0f} GB budget)")
