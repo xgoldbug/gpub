@@ -34,7 +34,80 @@ import argparse, datetime as dt, json, logging, os, shutil, signal, socket, subp
 from pathlib import Path
 from typing import Any, Optional
 
-VERSION = "gpub-agent 2.3"
+VERSION = "gpub-agent 2.4"
+
+
+def proc_ancestors(pid: int, limit: int = 64) -> set[int]:
+    """The pids above this one (parent, grandparent, ...), read from /proc. Empty where there is no /proc or the process is gone."""
+    out: set[int] = set()
+    try:
+        cur = int(pid)
+        for _ in range(limit):
+            stat = Path(f"/proc/{cur}/stat").read_text()
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])        # fields after the (comm): state ppid ...
+            if ppid <= 1: break
+            out.add(ppid); cur = ppid
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+_HEX64 = __import__("re").compile(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+
+
+def container_id_from_cgroup(text: str) -> Optional[str]:
+    """The 64-hex container id in a /proc/<pid>/cgroup text ('.../docker-<id>.scope', '/docker/<id>', '.../libpod-<id>.scope'),
+    None for a process that is in no container."""
+    m = _HEX64.search(text or "")
+    return m.group(0) if m else None
+
+
+def proc_container_id(pid: int) -> Optional[str]:
+    try:
+        return container_id_from_cgroup(Path(f"/proc/{int(pid)}/cgroup").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def running_containers(timeout: float = 5.0) -> dict[str, str]:
+    """{full container id: name} from the local container runtime (docker, else podman). Empty when there is none, it
+    cannot be asked, or it answers nothing: then no process is excused, which is the safe side."""
+    for exe in ("docker", "podman"):
+        path = shutil.which(exe)
+        if not path:
+            continue
+        try:
+            out = subprocess.run([path, "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}"], capture_output=True, text=True,
+                                 timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode != 0:
+            continue
+        got = {}
+        for line in out.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                got[parts[0].removeprefix("sha256:")] = parts[1].split(",")[0].strip()
+        return got
+    return {}
+
+
+def in_declared_container(pid: int, declared: set[str], containers: dict[str, str]) -> bool:
+    """True when pid runs inside a container whose name the booking declared as its own."""
+    if not declared:
+        return False
+    cid = proc_container_id(pid)
+    return bool(cid) and containers.get(cid) in declared
+
+
+def proc_start_ts(pid: int) -> Optional[float]:
+    """Unix time this process started (boot time + its starttime ticks), None where /proc cannot say."""
+    try:
+        ticks = int(Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[19])   # starttime = field 22 overall
+        btime = next(int(l.split()[1]) for l in Path("/proc/stat").read_text().splitlines() if l.startswith("btime "))
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
 DONE_CHECK_TIMEOUT_S = 120      # 2.3: job.done_check must be quick (count files, look for a marker)
 LOCK_MAX_HOLD_H = 6.0          # stale-lock age for the optional external lockfile (same rule as the coordinator)
 SKEW_LIMIT_S = 5.0
@@ -368,7 +441,8 @@ class Agent:
         for k, v in (job.get("env") or {}).items():
             env[str(k)] = str(v)
         env |= {"GPUB_BOOKING_ID": str(bid), "GPUB_RESOURCE": self.rid, "GPUB_SLOT_START": b["start"], "GPUB_SLOT_END": b["end"],
-                "GPUB_OWNER": b["owner_machine"], "GPUB_FROM_CACHE": "1" if from_cache else "0"}
+                "GPUB_OWNER": b["owner_machine"], "GPUB_FROM_CACHE": "1" if from_cache else "0",
+                "GPUB_JOB_NAME": str(b.get("job_name") or ""), "GPUB_MODEL": str(b.get("model") or "")}   # 2.4 (empty with an older coordinator)
         cwd = job.get("cwd") or str(Path.home())
         argv = ["bash", "-c", cmd] if isinstance(cmd, str) else [str(x) for x in cmd]
         if self.a.dry:
@@ -521,6 +595,8 @@ class Agent:
                     self.start_job(b, from_cache=True, resource=resource)
             # squatter watch during an exclusive active slot (observe + flag; never act)
             if exclusive and b["state"] == "active" and in_slot:
+                declared = set(b.get("containers") or [])       # 2.4: containers the booking named as its own
+                ctrs: Optional[dict] = None                      # asked of the runtime at most once per booking per poll, and only if needed
                 for app in gpu.get("apps") or []:
                     pid = app.get("pid")
                     if not pid or pid == os.getpid() or "ollama" in (app.get("name") or "").lower():
@@ -529,8 +605,17 @@ class Agent:
                         sid = os.getsid(pid)
                     except (ProcessLookupError, PermissionError):
                         sid = -1
-                    if sid in live_sids:
+                    if sid in live_sids or (live_sids & proc_ancestors(pid)):   # a child that left the job's session is still the job
                         continue
+                    if declared:
+                        if ctrs is None:
+                            ctrs = running_containers(self.a.timeout)
+                        if in_declared_container(pid, declared, ctrs):
+                            continue
+                    if getattr(self.a, "own_started_in_slot", False):        # opt-in: see --own-started-in-slot
+                        pst = proc_start_ts(pid)
+                        if pst is not None and pst >= start.timestamp():
+                            continue
                     key = f"{bid}:{pid}"
                     if key in self.st["squatters"]:
                         continue
@@ -624,6 +709,10 @@ def main() -> int:
                     help="copy each job log to <log-dir>/<resource>/<id>_<date>.log on exit ('' = no copy)")
     ap.add_argument("--timeout", type=float, default=8.0)
     ap.add_argument("--unload-lead", type=float, default=90.0, help="seconds before an exclusive slot to ask Ollama to unload")
+    ap.add_argument("--own-started-in-slot", action="store_true",
+                    help="during an exclusive slot, a GPU process that STARTED after the slot began counts as the holder's work and is "
+                         "not flagged (containers and remote ranks are never children of the job). A process already on the GPU "
+                         "before the slot began is still a squatter. Off by default: with it on, a stranger who starts mid-slot is missed.")
     ap.add_argument("--extend-lead", type=float, default=60.0, help="seconds before slot end to request an extension for a running job")
     ap.add_argument("--extend-min", type=int, default=15)
     ap.add_argument("--once", action="store_true"); ap.add_argument("--dry", action="store_true")

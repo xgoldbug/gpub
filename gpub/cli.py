@@ -172,6 +172,13 @@ def _followup_line(f: dict) -> str:
             f"{fmt_local(f['created_at'])}  {f['detail']}{nxt}" + (f"\n        log {f['log_path']}" if f.get("log_path") else ""))
 
 
+def _tag(b: dict) -> str:
+    """'[job-name · model] ' in front of a booking's purpose; the model part only where one was declared."""
+    if not b.get("job_name"):
+        return ""
+    return f"[{b['job_name']}" + (f" · {b['model']}" if b.get("model") else "") + "] "
+
+
 def cmd_status(a):
     s = api("GET", "/status", auth=False)
     fol = s.get("followups") or []
@@ -185,7 +192,7 @@ def cmd_status(a):
         print(f"{res['resource_id']:12} {res['model'] or '':28} budget {res['capacity_gb']:.0f} GB"
               + (f"  shared in use {r['shared_in_use_gb']:.0f} GB" if r["shared_in_use_gb"] else ""))
         for x in r["active"]:
-            print(f"   ACTIVE #{x['id']} {x['mode']:9} {x['priority']:11} {x['owner_machine']:10} until {fmt_local(x['end'])}  {x['purpose']}")
+            print(f"   ACTIVE #{x['id']} {x['mode']:9} {x['priority']:11} {x['owner_machine']:10} until {fmt_local(x['end'])}  " + _tag(x) + f"{x['purpose']}" + (f"  ({x['health']})" if x.get("health") else ""))
         if not r["active"]:
             print("   idle")
         if r["external_lock"]:
@@ -197,7 +204,7 @@ def cmd_status(a):
             have = (["ollama " + str(len(oll)) + " models"] if "ollama" in r["caps"] else []) + other
             print(f"   has    {', '.join(have)[:150] or 'nothing listed'}" + (f"  ({r['caps_note']})" if r.get("caps_note") else ""))
         for n in r["next"]:
-            print(f"   next   #{n['id']} {n['mode']:9} {n['priority']:11} {n['owner_machine']:10} {fmt_local(n['start'])} -> {fmt_local(n['end'])[-5:]}  {n['purpose']}")
+            print(f"   next   #{n['id']} {n['mode']:9} {n['priority']:11} {n['owner_machine']:10} {fmt_local(n['start'])} -> {fmt_local(n['end'])[-5:]}  " + _tag(n) + f"{n['purpose']}")
     print(f"coordinator time {fmt_local(s['utc'])} ({LOCAL_TZ})")
 
 
@@ -215,7 +222,7 @@ def cmd_ls(a):
         shared = f" {b['vram_budget_gb']:.0f}G" if b.get("vram_budget_gb") else ""
         rr = f"  RRULE {b['rrule']}" if b.get("rrule") else ""
         print(f"#{b['id']:<5} {b['state']:9} {b['resource_id']:12} {b['mode']}{shared:5} {b['priority']:11} "
-              f"{b['owner_machine']:10} {fmt_local(b['start'])} -> {fmt_local(b['end'])[-5:]}  {b['purpose']}{rr}")
+              f"{b['owner_machine']:10} {fmt_local(b['start'])} -> {fmt_local(b['end'])[-5:]}  " + _tag(b) + f"{b['purpose']}{rr}")
 
 
 def _booking_payload(a) -> dict:
@@ -223,6 +230,9 @@ def _booking_payload(a) -> dict:
          "vram_budget_gb": parse_gb(a.shared) if a.shared else None, "priority": a.priority,
          "duration_min": parse_duration(a.for_), "purpose": a.purpose or "", "tz": local_tz_name(),
          "grace_min": 0 if getattr(a, "no_lease", False) else a.grace, "enforce": "soft"}
+    if getattr(a, "job_name", None): p["job_name"] = a.job_name          # required by 2.4 coordinators after their grace period
+    if getattr(a, "model", None): p["model"] = a.model
+    if getattr(a, "container", None): p["containers"] = a.container
     return p
 
 
@@ -272,6 +282,12 @@ def cmd_book(a):
     kind = "template" if b["state"] == "template" else "booking"
     print(f"{kind} #{b['id']} {b['mode']} {b['resource_id']} {fmt_local(b['start'])} -> {fmt_local(b['end'])[-5:]} "
           f"({b['priority']}) {b['purpose']}" + (f"  RRULE {b['rrule']} in {b['tz']}" if b.get("rrule") else ""))
+    if b.get("job_name"):
+        print(f"job name: {b['job_name']} ({b.get('job_name_source') or 'set'}; role {b.get('role') or 'single'})"
+              + f"; model: {b.get('model') or 'none declared'}" + (f"; containers: {', '.join(b['containers'])}" if b.get("containers") else ""))
+        if b.get("job_name_source") == "derived":
+            print("NOTE: no --job-name was given, so the name above was derived. Name the job: unnamed bookings are refused once "
+                  "the coordinator's grace period ends.")
     if b.get("job"):
         print(f"job attached: the {b['resource_id']} host agent runs it at slot start and heartbeats for it. "
               f"On exit the log is copied to the agent's --log-dir ({b['resource_id']}/<id>_<date>.log).")
@@ -406,6 +422,8 @@ def cmd_submit(a):
     p = {"name": a.name, "target": a.gpu, "mode": "shared" if a.shared else "exclusive",
          "need_gb": parse_gb(a.need) if a.need else 0, "duration_min": parse_duration(a.for_), "priority": a.priority,
          "after_ok": a.after_ok or [], "after_end": a.after_end or [], "job": job, "purpose": a.purpose or "", "grace_min": a.grace}
+    if getattr(a, "model", None): p["model"] = a.model
+    if getattr(a, "container", None): p["containers"] = a.container
     if a.needs:
         p["needs"] = _needs(a.needs)
     q = api("POST", "/queue", json=p)
@@ -536,6 +554,11 @@ def main():
         s.add_argument("--shared", metavar="GB", help="shared mode with this VRAM budget, e.g. 20G")
         s.add_argument("--priority", default="interactive", choices=["critical", "sweep", "interactive", "background"])
         s.add_argument("--purpose", default=""); s.add_argument("--grace", type=int, default=5, help="minutes without heartbeat before the lease expires")
+        s.add_argument("--job-name", dest="job_name", help="short name of the job (nightly-eval, ocr-batch-3). Required once the "
+                       "coordinator's grace period ends; until then one is derived and a signal says so")
+        s.add_argument("--model", help="the model the job runs, if any (shown in status and ls)")
+        s.add_argument("--container", action="append", metavar="NAME", help="a container that belongs to this booking (repeatable): "
+                       "GPU processes inside it are the job, not squatters")
         s.add_argument("--wait", help="earliest-fit: wait up to this long for a slot (30m, 2h)")
     s = sub.add_parser("book"); booking_args(s)
     s.add_argument("--at", help="start: 'now', '+30m', '02:00', 'tomorrow 02:00', 'tue 02:00', ISO")
@@ -569,6 +592,8 @@ def main():
     s.add_argument("--after-end", type=int, action="append", metavar="QID", help="start after this request ends, however")
     s.add_argument("--shared", action="store_true", help="run beside a standing shared booking (budget = --need)")
     s.add_argument("--all-members", action="store_true", help="group target: run on every member with GPUB_RANK etc.")
+    s.add_argument("--model", help="the model the job runs, if any")
+    s.add_argument("--container", action="append", metavar="NAME", help="a container that belongs to this job (repeatable)")
     s.add_argument("--purpose", default=""); s.add_argument("--grace", type=int, default=5)
     s.add_argument("--job"); s.add_argument("--cwd"); s.add_argument("--env", action="append", metavar="K=V")
     s.add_argument("--on-slot-end", default="term", choices=["term", "continue"])

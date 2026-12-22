@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.4 — 2026-12-19
+
+Every booking says what it is: a name, the model it runs, and which containers are its own. Unfinished work is announced
+outside gpub, not only inside it.
+
+- **Job names are required**, with a grace period. A booking with no `job_name` is still accepted during the grace
+  period: it is listed under a derived name and raises one yellow `JOB_NAME_MISSING` signal to its owner. Set
+  `GPUB_JOB_NAME_REQUIRED_FROM=YYYY-MM-DD` on the coordinator to refuse unnamed bookings from that day (the signal quotes
+  the date until then), or `GPUB_REQUIRE_JOB_NAME=1` to refuse them at once (HTTP 422). Queue requests already carry a
+  name; recurrences take their template's. `gpub book/run --job-name NAME`.
+- **Model.** `--model NAME` on `book`, `run` and `submit` (`model` in the request body, or `job.model`). Optional: a
+  job with no model says "none declared". Shown as `[job-name · model]` in `gpub status` and `gpub ls`, returned by
+  `/status` and `/bookings`, and given to the job as `GPUB_MODEL` (with `GPUB_JOB_NAME`).
+- **Group roles and health.** A group booking's rows are `group`, `driver` (the member that runs the job) and `member`;
+  the group row and passive members point at the driver (`driver_booking_id`). `/status` gives each active row a
+  `health` (`ok`, `hold`, `down`, `pending`), and a group row or passive member reports its driver's, so a reader never
+  calls a healthy group down.
+- **Squatter detection knows the job's containers.** `--container NAME` (repeatable; `containers` in the body): a GPU
+  process inside a container the booking named is the job, not a squatter, on every member of a group. A process that
+  left the job's session but is still its descendant is the job too. `--own-started-in-slot` on the agent (off by default)
+  also excuses anything started after the slot began.
+- **Outside notifier.** With `GPUB_NOTIFY_CMD` set on the coordinator, each new signal whose type is in
+  `GPUB_NOTIFY_TYPES` (default `FOLLOWUP_OPEN,FOLLOWUP_REBOOKED`) is handed to that command once, as one JSON object on
+  stdin (no shell). Exit 0 marks it sent; a failing command is retried five times. Signals older than 24 hours are never
+  sent, so switching it on does not replay history.
+- A rebook keeps the job name, model and containers of the work it continues.
+- A job booked with `--done-check` on a GPU whose agent is too old to run it no longer passes as finished on exit 0: it
+  opens a follow-up that says the check was not run (and is not re-queued blindly).
+- `GPUB_STATUS_ALIASES="old_key=new_key,..."` on the coordinator: each `/status` resource entry also carries `old_key`,
+  for readers written against an earlier coordinator's field names.
+- New: `sql/migration_07_named_jobs.sql`, `sql/migration_08_model_containers.sql` (both additive, safe to re-run),
+  `gpub/health.py`, `tests/test_named.py`.
+- Upgrade: apply migrations 07 and 08, restart the coordinator, then the agents. Older agents and clients keep working
+  with a 2.4 coordinator during the grace period: their bookings get derived names and the signal above; an older agent
+  ignores `containers`, so it flags as before.
+- Versions: `gpub-coordinator 2.4`, `gpub-agent 2.4`. New gate: named (63 checks).
+
 ## 2.3 — 2026-12-19
 
 Follow-ups: a job that did not finish can no longer pass for one that did.

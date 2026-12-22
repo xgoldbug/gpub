@@ -47,7 +47,7 @@ Identity: Bearer token -> machine row, AND request source IP must equal that mac
 Nothing is ever deleted; DELETE is trigger-blocked in the schema.
 """
 
-import argparse, asyncio, datetime as dt, hashlib, json, logging, os, re, secrets, socket, sys, time
+import argparse, asyncio, datetime as dt, hashlib, json, logging, os, re, secrets, socket, subprocess, sys, time
 from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -65,14 +65,20 @@ SQL_DIR = HERE.parent / "sql"
 SCHEMA = SQL_DIR / "schema.sql"
 MIGRATIONS = [SQL_DIR / "migration_01_agents.sql", SQL_DIR / "migration_02_pairs.sql",
               SQL_DIR / "migration_03_queue.sql", SQL_DIR / "migration_05_caps.sql",
-              SQL_DIR / "migration_06_followups.sql"]   # applied after SCHEMA, in order
+              SQL_DIR / "migration_06_followups.sql", SQL_DIR / "migration_07_named_jobs.sql",
+              SQL_DIR / "migration_08_model_containers.sql"]   # applied after SCHEMA, in order
               # (migration_04_audit_chain.sql is applied by hand where wanted; nothing here depends on it)
 LOCK_MAX_HOLD_H = 6.0            # stale-lock age; must match the max-hold rule of any legacy tool sharing the lockfile
 PRIORITY_RANK = {"critical": 0, "sweep": 1, "interactive": 2, "background": 3}
-VERSION = "gpub-coordinator 2.3"
+VERSION = "gpub-coordinator 2.4"
+import importlib.util as _ilu
+_hs = _ilu.spec_from_file_location("gpub_health", HERE / "health.py"); H = _ilu.module_from_spec(_hs); _hs.loader.exec_module(H)   # pure rules, no I/O
 AGENT_STALE_S = float(os.environ.get("GPUB_AGENT_STALE_S", "300"))   # telemetry older than this -> AGENT_DOWN (yellow); env only for the gate fixture
 AGENT_SIGNAL_TYPES = {"SQUATTER_DETECTED", "OLLAMA_UNLOADED", "COORDINATOR_DEGRADED", "JOB_OVERRUN", "JOB_SLOT_END_TERM",
                       "CLOCK_SKEW", "AGENT_UP", "AGENT_NOTE", "LANE_BLOCKED"}
+# GPUB_STATUS_ALIASES="old_key=new_key,...": each /status resource entry also carries old_key with new_key's value, so a
+# reader written against an earlier coordinator's field names does not break on upgrade. Unknown new_keys are ignored.
+STATUS_ALIASES = dict(kv.split("=", 1) for kv in os.environ.get("GPUB_STATUS_ALIASES", "").replace(" ", "").split(",") if "=" in kv)
 EXTEND_MAX_MIN = 240             # one extension request may not exceed this
 HORIZON_DAYS = 21                # recurring bookings are written this far ahead; `free` searches no further (2.1.1: 14)
 NEED_MAX = 20                    # entries per queue request's needs
@@ -267,11 +273,13 @@ def rrule_expand(c: psycopg.Connection, horizon_days: int = HORIZON_DAYS) -> Non
                     c.execute("SELECT set_config('gpub.actor', 'coordinator', true)")
                     occ = c.execute(
                         """INSERT INTO bookings (resource_id, owner_machine, mode, vram_budget_gb, priority, state,
-                             purpose, slot, tz, parent_id, job, enforce, grace_min)
-                           VALUES (%s,%s,%s,%s,%s,'booked',%s,tstzrange(%s,%s,'[)'),%s,%s,%s,%s,%s) RETURNING *""",
+                             purpose, slot, tz, parent_id, job, enforce, grace_min, job_name, job_name_source, role, model, containers)
+                           VALUES (%s,%s,%s,%s,%s,'booked',%s,tstzrange(%s,%s,'[)'),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                         (t["resource_id"], t["owner_machine"], t["mode"], t["vram_budget_gb"], t["priority"],
                          t["purpose"], occ_utc, occ_utc + dur, t["tz"], t["id"], json.dumps(t["job"]) if t["job"] else None,
-                         t["enforce"], t["grace_min"]),
+                         t["enforce"], t["grace_min"], t.get("job_name") or H.derive_job_name(t["job"], t["purpose"]),
+                         t.get("job_name_source") or "derived", "group" if tres.get("members") else "single",
+                         t.get("model"), t.get("containers") or []),
                     ).fetchone()
                     if tres.get("members"):
                         pair_members_insert(c, occ, tres)
@@ -530,10 +538,16 @@ def _place(c, q: dict, r: dict, now: dt.datetime) -> bool:
         with c.transaction():
             row = c.execute(
                 """INSERT INTO bookings (resource_id, owner_machine, mode, vram_budget_gb, priority, state, purpose, slot, tz,
-                     job, enforce, grace_min)
-                   VALUES (%s,%s,%s,%s,%s,'booked',%s,tstzrange(%s,%s,'[)'),'UTC',%s,'soft',%s) RETURNING *""",
+                     job, enforce, grace_min, job_name, job_name_source, role, model, containers)
+                   VALUES (%s,%s,%s,%s,%s,'booked',%s,tstzrange(%s,%s,'[)'),'UTC',%s,'soft',%s,%s,%s,%s,%s,%s) RETURNING *""",
                 (r["resource_id"], q["owner_machine"], mode, budget, q["priority"], f"[queue #{q['id']}] {q['name']}: {q['purpose']}"[:300],
-                 start, end, json.dumps(q["job"]), q["grace_min"])).fetchone()
+                 start, end, json.dumps(q["job"]), q["grace_min"],
+                 # a rebook keeps the name of the work it continues (the queue row's own name is "rebook 1/2 of #N")
+                 H.normalize_job_name((q["job"] or {}).get("_rebook_job_name")) or H.normalize_job_name(q.get("name")) or H.derive_job_name(q["job"], q["purpose"]),
+                 ((q["job"] or {}).get("_rebook_job_name_source") or "caller") if H.normalize_job_name((q["job"] or {}).get("_rebook_job_name"))
+                 else ("caller" if H.normalize_job_name(q.get("name")) else "derived"),
+                 "group" if r.get("members") else "single",
+                 H.normalize_model((q["job"] or {}).get("model")), H.normalize_containers((q["job"] or {}).get("containers")))).fetchone()
             if r.get("members"):
                 pair_members_insert(c, row, r)
             if not c.execute("""UPDATE queue SET state='placed', booking_id=%s, placed_on=%s, placed_at=now(), wait_reason=NULL
@@ -648,7 +662,9 @@ def _rebook(c, w: dict, job: dict, root: int, attempt: int, max_n: int, kind: st
            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
         (w["owner_machine"], f"rebook {attempt}/{max_n} of #{root}", w["resource_id"], "shared" if shared else "exclusive",
          float(w["vram_budget_gb"] or 0) if shared else 0, minutes, w["priority"],
-         json.dumps(job | {"_rebook_root": root, "_rebook_attempt": attempt}),
+         json.dumps(({"model": w["model"]} if w.get("model") else {}) | ({"containers": w["containers"]} if w.get("containers") else {}) | job
+                    | {"_rebook_root": root, "_rebook_attempt": attempt, "_rebook_job_name": w.get("job_name"),
+                       "_rebook_job_name_source": w.get("job_name_source") or "derived"}),
          f"[rebook {attempt}/{max_n} of #{root}: {kind}] {purpose}"[:300], w["grace_min"])).fetchone()
     old = c.execute("SELECT id FROM queue WHERE booking_id=%s", (w["id"],)).fetchone()
     if old:
@@ -668,6 +684,11 @@ def followup_on_exit(c, b: dict, job_id: Optional[int], rc: Optional[int], slot_
     root = int(job.get("_rebook_root") or w["id"])
     attempt = int(job.get("_rebook_attempt") or 0)
     kind = classify_exit(rc, slot_end_term, done_check_rc)
+    # 2.4: the job asked for a done-check but the agent reported none (an agent older than 2.3 does not run them). An exit 0
+    # nobody checked must not pass for finished work: open a follow-up for a person, and do not re-run the job blindly.
+    unverified = kind is None and rc == 0 and bool(job.get("done_check")) and done_check_rc is None
+    if unverified:
+        kind = "done_check"
     if kind is None:
         done = c.execute("""UPDATE followups SET state='resolved', resolved_at=now(), resolved_by='coordinator',
                                    resolved_note=%s WHERE root_booking_id=%s AND state IN ('open','rebooked') RETURNING id""",
@@ -684,6 +705,8 @@ def followup_on_exit(c, b: dict, job_id: Optional[int], rc: Optional[int], slot_
               "done_check": f"exited 0 but its done-check says the work is not complete (check rc={done_check_rc})",
               "failed": f"failed (exit {rc})",
               "lost": "ended with no exit code reported (agent down or restarted)"}[kind]
+    if unverified:
+        detail = "exited 0 but its done-check was NOT RUN (the agent on this GPU is older than 2.3), so nobody checked the work is complete"
     if note:
         detail += f"; {note}"
     f = c.execute("""INSERT INTO followups (booking_id, job_id, root_booking_id, attempt, resource_id, owner_machine, kind,
@@ -695,7 +718,7 @@ def followup_on_exit(c, b: dict, job_id: Optional[int], rc: Optional[int], slot_
 
     max_n = int(job.get("rebook") or 0)
     on = job.get("rebook_on") or DEFAULT_REBOOK_ON
-    if max_n > 0 and kind in on and attempt < max_n:
+    if max_n > 0 and kind in on and attempt < max_n and not unverified:
         q = _rebook(c, w, {k: v for k, v in job.items() if not k.startswith("_rebook_")}, root, attempt + 1, max_n, kind)
         f = c.execute("UPDATE followups SET state='rebooked', rebook_queue_id=%s WHERE id=%s RETURNING *", (q["id"], f["id"])).fetchone()
         emit(c, type_="FOLLOWUP_REBOOKED", severity="yellow", resource_id=w["resource_id"], booking_id=w["id"],
@@ -704,7 +727,8 @@ def followup_on_exit(c, b: dict, job_id: Optional[int], rc: Optional[int], slot_
                      f"(attempt {attempt + 1} of {max_n}, {q['duration_min']} min); it starts as soon as the GPU is free."
                      + (f" Log {log_path}" if log_path else ""))
     else:
-        why = ("no automatic rebook was asked for (book with --rebook N)" if max_n == 0 else
+        why = ("upgrade the agent on this GPU, or check the output by hand" if unverified else
+               "no automatic rebook was asked for (book with --rebook N)" if max_n == 0 else
                f"rebook limit reached ({attempt} of {max_n})" if attempt >= max_n else
                f"{kind} is not in this job's rebook_on {list(on)}")
         emit(c, type_="FOLLOWUP_OPEN", severity="red", resource_id=w["resource_id"], booking_id=w["id"],
@@ -724,6 +748,55 @@ def followup_lost_sweep(c, now: dt.datetime) -> None:
                      (now - dt.timedelta(seconds=2 * AGENT_STALE_S),)).fetchall()
     for r in rows:
         followup_on_exit(c, r, r["job_id"], None, False, None, r["log_path"])
+
+
+# ------------------------------------------------------------------ outside notifier (2.4)
+NOTIFY_TYPES_DEFAULT = "FOLLOWUP_OPEN,FOLLOWUP_REBOOKED"
+NOTIFY_MAX_AGE_H = 24            # a signal older than this is never sent (so switching the notifier on does not replay history)
+NOTIFY_PER_TICK = 5
+NOTIFY_TRIES = 5                 # per signal, per coordinator process
+NOTIFY_TIMEOUT_S = 15
+_notify_tries: dict[int, int] = {}
+
+
+def notify_sweep(c) -> int:
+    """gpub's signals live in its own database; nobody outside sees them unless they ask. With GPUB_NOTIFY_CMD set, each new
+    signal whose type is in GPUB_NOTIFY_TYPES (default: follow-ups that need a person or were re-queued) is handed to that
+    command ONCE as one JSON object on stdin (no shell; the command line is split like a shell would). Exit 0 marks the
+    signal sent (signals.mirrored). A failing command is retried on later ticks, NOTIFY_TRIES times, then left alone and
+    logged. Returns how many were sent. Runs after everything else in the tick and never raises into it."""
+    cmd = os.environ.get("GPUB_NOTIFY_CMD", "").strip()
+    if not cmd:
+        return 0
+    import shlex
+    types = [t.strip() for t in os.environ.get("GPUB_NOTIFY_TYPES", NOTIFY_TYPES_DEFAULT).split(",") if t.strip()]
+    rows = c.execute("""SELECT s.*, b.job_name, b.model, b.owner_machine, b.purpose FROM signals s LEFT JOIN bookings b ON b.id = s.booking_id
+                         WHERE NOT s.mirrored AND s.type = ANY(%s) AND s.ts > now() - make_interval(hours => %s)
+                         ORDER BY s.id LIMIT 200""", (types, NOTIFY_MAX_AGE_H)).fetchall()
+    sent = tried = 0
+    for s in rows:
+        if _notify_tries.get(s["id"], 0) >= NOTIFY_TRIES:
+            continue
+        if tried >= NOTIFY_PER_TICK:
+            break
+        tried += 1
+        body = {"signal_id": s["signal_id"], "ts": s["ts"].isoformat(), "type": s["type"], "severity": s["severity"],
+                "from_machine": s["from_machine"], "to_machines": s["to_machines"], "resource_id": s["resource_id"],
+                "booking_id": s["booking_id"], "ack_required": s["ack_required"], "message": s["message"],
+                "job_name": s.get("job_name"), "model": s.get("model"), "owner_machine": s.get("owner_machine"),
+                "purpose": s.get("purpose"), "coordinator": VERSION}
+        try:
+            rc = subprocess.run(shlex.split(cmd), input=json.dumps(body).encode(), stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=NOTIFY_TIMEOUT_S).returncode
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            rc = f"{type(e).__name__}: {e}"
+        if rc == 0:
+            c.execute("UPDATE signals SET mirrored=true WHERE id=%s", (s["id"],)); c.commit(); sent += 1
+        else:
+            n = _notify_tries[s["id"]] = _notify_tries.get(s["id"], 0) + 1
+            (log.error if n >= NOTIFY_TRIES else log.warning)("notifier did not take %s (%s), try %s of %s%s", s["signal_id"], rc, n,
+                                                              NOTIFY_TRIES, "; giving up on it" if n >= NOTIFY_TRIES else "")
+    return sent
 
 
 def tick(db: str) -> None:
@@ -808,6 +881,12 @@ def tick(db: str) -> None:
         except Exception:
             c.rollback()
             log.exception("follow-up sweep failed")
+        # 7. hand new follow-up signals to the outside notifier, if one is configured
+        try:
+            notify_sweep(c)
+        except Exception:
+            c.rollback()
+            log.exception("notify sweep failed")
 
 
 _agent_state: dict[str, str] = {}      # resource_id -> 'up' | 'down' (process-local; re-derived on restart)
@@ -888,12 +967,17 @@ def pair_members_insert(c, pr: dict, r: dict) -> list[dict]:
             mjob["release_on_exit"] = False
         row = c.execute(
             """INSERT INTO bookings (resource_id, owner_machine, mode, priority, state, purpose, slot, tz, pair_id, job,
-                 enforce, grace_min)
-               VALUES (%s,%s,'exclusive',%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                 enforce, grace_min, job_name, job_name_source, role, model, containers)
+               VALUES (%s,%s,'exclusive',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
             (mid, pr["owner_machine"], pr["priority"], pr["state"], f"[{r['resource_id']} #{pr['id']}] {pr['purpose']}",
              pr["slot"], pr["tz"], pr["id"], json.dumps(mjob) if carries_job else None, pr["enforce"],
-             pr["grace_min"] if carries_job else 0)).fetchone()
+             pr["grace_min"] if carries_job else 0, pr.get("job_name"), pr.get("job_name_source"),
+             "driver" if (bool(job) and mid == driver) else "member", pr.get("model"), pr.get("containers") or [])).fetchone()
         out.append(row)
+    # 2.4: the group row and every non-driver member point at the DRIVER's booking; without a job the group row is its own driver
+    driver_id = next((x["id"] for x in out if x["role"] == "driver"), pr["id"])
+    c.execute("""UPDATE bookings SET driver_booking_id=%s, role = CASE WHEN id=%s THEN 'group' ELSE role END
+                  WHERE id=%s OR (pair_id=%s AND role='member')""", (driver_id, pr["id"], pr["id"], pr["id"]))
     if job:   # the driver member's agent heartbeats; the pair row must not expire for want of one
         c.execute("UPDATE bookings SET grace_min=0 WHERE id=%s", (pr["id"],))
     return out
@@ -964,22 +1048,43 @@ def build_app(db: str):
         enforce: str = "soft"
         grace_min: int = 5
         job: Optional[dict] = None
+        job_name: Optional[str] = None                # short human name. Required (see H.job_name_policy); in the grace period one is derived
+        model: Optional[str] = None                   # 2.4: the model the job runs, if any (job.model is read when this is empty)
+        containers: list[str] = []                    # 2.4: containers that belong to this booking (job.containers likewise)
 
     def insert_booking(c, m: dict, p: BookingIn, start: dt.datetime, state: str = "booked") -> dict:
         end = start + dt.timedelta(minutes=p.duration_min)
         c.execute("SELECT set_config('gpub.actor', %s, true)", (m["machine"],))
+        r = c.execute("SELECT * FROM resources WHERE resource_id=%s", (p.resource_id,)).fetchone()
+        jn = H.normalize_job_name(getattr(p, "job_name", None)); jsrc = "caller" if jn else "derived"
+        unnamed_until = None
+        if not jn:
+            policy, since = H.job_name_policy(os.environ, dt.datetime.now().date())
+            if policy == "require":
+                raise HTTPException(422, "job_name is required" + (f" (since {since})" if since else "")
+                                    + ": name the job, e.g. --job-name nightly-eval")
+            jn = H.derive_job_name(p.job, p.purpose); unnamed_until = since or ""
+        model = H.normalize_model(p.model) or H.normalize_model((p.job or {}).get("model"))
+        containers = H.normalize_containers(p.containers) or H.normalize_containers((p.job or {}).get("containers"))
         row = c.execute(
             """INSERT INTO bookings (resource_id, owner_machine, mode, vram_budget_gb, priority, state, purpose,
-                 slot, tz, rrule, job, enforce, grace_min)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,tstzrange(%s,%s,'[)'),%s,%s,%s,%s,%s) RETURNING *""",
+                 slot, tz, rrule, job, enforce, grace_min, job_name, job_name_source, role, model, containers)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,tstzrange(%s,%s,'[)'),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
             (p.resource_id, m["machine"], p.mode, p.vram_budget_gb, p.priority, state, p.purpose, start, end,
-             p.tz, p.rrule, json.dumps(p.job) if p.job else None, p.enforce, p.grace_min)).fetchone()
-        r = c.execute("SELECT * FROM resources WHERE resource_id=%s", (p.resource_id,)).fetchone()
+             p.tz, p.rrule, json.dumps(p.job) if p.job else None, p.enforce, p.grace_min,
+             jn, jsrc, "group" if (r and r.get("members")) else "single", model, containers)).fetchone()
+        if unnamed_until is not None:
+            emit(c, type_="JOB_NAME_MISSING", severity="yellow", from_machine="coordinator", resource_id=p.resource_id,
+                 booking_id=row["id"], to=[m["machine"]],
+                 message=f"#{row['id']} on {p.resource_id} was booked by {m['machine']} without a job name; it is listed as "
+                         f"'{jn}' (derived). Add --job-name (\"job_name\" in the request body)."
+                         + (f" From {unnamed_until} a booking without one is refused." if unnamed_until else ""))
         if r and r.get("members"):                      # a pair is booked exclusive, as one, or not at all
             if p.mode != "exclusive":
                 raise HTTPException(422, f"{p.resource_id} is a pair resource: exclusive bookings only")
             if state != "template":
                 pair_members_insert(c, row, r)
+                row = c.execute("SELECT * FROM bookings WHERE id=%s", (row["id"],)).fetchone()   # driver_booking_id is set by now
         return row
 
     def redact(b: dict) -> dict:
@@ -1010,11 +1115,12 @@ def build_app(db: str):
         for r in c.execute("SELECT * FROM resources ORDER BY resource_id").fetchall():
             active = c.execute(
                 """SELECT b.id, b.owner_machine, b.mode, b.vram_budget_gb, b.priority, b.purpose, b.slot,
-                          l.last_heartbeat, l.heartbeats
+                          l.last_heartbeat, l.heartbeats,
+                          b.job_name, b.role, b.pair_id, b.driver_booking_id, b.grace_min, b.state, b.model, b.containers
                      FROM bookings b LEFT JOIN leases l ON l.booking_id=b.id
                     WHERE b.resource_id=%s AND b.state='active' ORDER BY lower(b.slot)""", (r["resource_id"],)).fetchall()
             nxt = c.execute(
-                """SELECT id, owner_machine, mode, vram_budget_gb, priority, purpose, slot FROM bookings
+                """SELECT id, owner_machine, mode, vram_budget_gb, priority, purpose, slot, job_name, role, pair_id, driver_booking_id, model FROM bookings
                     WHERE resource_id=%s AND state='booked' AND lower(slot) > %s ORDER BY lower(slot) LIMIT 3""",
                 (r["resource_id"], now)).fetchall()
             lock = _lock_read(r["gpu_lock_path"]) if r["gpu_lock_path"] else None
@@ -1030,11 +1136,34 @@ def build_app(db: str):
             jobs = c.execute("""SELECT j.booking_id, j.pid, j.state, j.started_at, j.from_cache FROM jobs j
                                 JOIN bookings b ON b.id=j.booking_id WHERE b.resource_id=%s AND j.state='running'
                                 ORDER BY j.started_at""", (r["resource_id"],)).fetchall()
-            out.append({"resource": to_json(r), "active": [to_json(a) for a in active],
+            # 2.4: health per active row; a group row or passive member mirrors its DRIVER's lease and job, so a reader never calls it down
+            _running = {j["booking_id"] for j in jobs}; _now_ts = now.timestamp()
+            def _lf(b):
+                lh = b.get("last_heartbeat"); sl = b.get("slot")
+                return {"id": b["id"], "role": b.get("role") or "single", "state": b.get("state") or "active", "grace_min": b.get("grace_min") or 0,
+                        "heartbeats": b.get("heartbeats") or 0, "last_heartbeat_ts": lh.timestamp() if lh else None,
+                        "slot_start_ts": sl.lower.timestamp() if sl is not None and getattr(sl, "lower", None) else None}
+            enriched = []
+            for a in active:
+                drv = None; drv_running = False; did = a.get("driver_booking_id")
+                if did and did != a["id"]:
+                    d = c.execute("""SELECT b.id, b.role, b.state, b.grace_min, b.slot, l.last_heartbeat, l.heartbeats
+                                       FROM bookings b LEFT JOIN leases l ON l.booking_id=b.id WHERE b.id=%s""", (did,)).fetchone()
+                    if d:
+                        drv = _lf(d); drv_running = bool(c.execute("SELECT 1 FROM jobs WHERE booking_id=%s AND state='running'", (did,)).fetchone())
+                hf = H.health(_lf(a), drv, _now_ts, a["id"] in _running, drv_running)
+                enriched.append(to_json(a) | {"health": hf["health"], "effective_heartbeats": hf["effective_heartbeats"],
+                                              "effective_last_heartbeat": dt.datetime.fromtimestamp(hf["effective_last_heartbeat_ts"], dt.UTC).isoformat() if hf["effective_last_heartbeat_ts"] else None,
+                                              "health_via": hf["via"]})
+            entry = {"resource": to_json(r), "active": enriched,
                         "next": [to_json(n) for n in nxt],
                         "shared_in_use_gb": float(sum((a["vram_budget_gb"] or 0) for a in active)),
                         "external_lock": lock, "gpu": gpu, "agent": agent, "jobs_running": [to_json(j) for j in jobs],
-                        "caps": sorted(have), "caps_note": cap_note})
+                        "caps": sorted(have), "caps_note": cap_note}
+            for alias, src in STATUS_ALIASES.items():      # readers written against an older /status keep working
+                if src in entry and alias not in entry:
+                    entry[alias] = entry[src]
+            out.append(entry)
         return out
 
     @app.get("/status")
@@ -1392,6 +1521,8 @@ def build_app(db: str):
         purpose: str = ""
         grace_min: int = Field(default=5, ge=0)
         needs: list[str] = []                         # 2.2: capabilities the GPU must have (see migration_05)
+        model: Optional[str] = None                   # 2.4: stored as job.model; becomes the booking's model when placed
+        containers: list[str] = []                    # 2.4: stored as job.containers
 
     def queue_json(q: dict, public: bool = True) -> dict:
         d = to_json(q)
@@ -1422,7 +1553,9 @@ def build_app(db: str):
                 """INSERT INTO queue (owner_machine, name, target, mode, need_gb, duration_min, priority, after_ok, after_end,
                      job, purpose, grace_min, needs) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                 (m["machine"], p.name, p.target, p.mode, p.need_gb, p.duration_min, p.priority, p.after_ok, p.after_end,
-                 json.dumps(p.job), p.purpose, p.grace_min, needs)).fetchone()
+                 json.dumps(p.job | ({"model": H.normalize_model(p.model)} if H.normalize_model(p.model) else {})
+                            | ({"containers": H.normalize_containers(p.containers)} if H.normalize_containers(p.containers) else {})),
+                 p.purpose, p.grace_min, needs)).fetchone()
             emit(c, type_="QUEUE_SUBMITTED", severity="green", from_machine=m["machine"], to=["*"],
                  message=f"queue #{row['id']} {p.name} -> {p.target} ({p.priority}, {p.need_gb:g} GB, {p.duration_min} min)"
                          + (f" after-ok {p.after_ok}" if p.after_ok else "") + (f" after-end {p.after_end}" if p.after_end else "")
